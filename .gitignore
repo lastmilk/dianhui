@@ -1,0 +1,17 @@
+/data/
+/dianhui.exe
+/dianhui
+/builder/node_modules/
+/site/node_modules/
+/site/dist/
+/site/public/flutter_service_worker.js
+/blog-builder/node_modules/
+/blog-builder/hexo/node_modules/
+**/node_modules/
+/client/.dart_tool/
+/client/build/
+/client/.flutter-plugins-dependencies
+/.gocache/
+**/local.properties
+**/Generated.xcconfig
+**/flutter_export_environment.sh

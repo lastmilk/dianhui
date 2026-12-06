@@ -1,0 +1,22 @@
+[Unit]
+Description=Dianhui VitePress publishing service
+After=network-online.target postgresql.service
+Wants=network-online.target
+Requires=postgresql.service
+
+[Service]
+User=dianhui
+Group=dianhui
+EnvironmentFile=/etc/dianhui/service.env
+WorkingDirectory=/opt/dianhui
+ExecStart=/opt/dianhui/dianhui
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/dianhui/data
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
