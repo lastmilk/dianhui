@@ -217,6 +217,11 @@ func recordSecurityWarning(s *State, username, slug, reason string) int {
 	m := s.Moderation[username]
 	m.Warnings = append(recentWarnings(m, now), ModerationWarning{At: now, Document: slug, Reason: reason})
 	m.AttestationRequired = true
+	if len(m.Warnings) >= 3 {
+		s.cancel(username, "")
+	} else {
+		s.cancel(username, slug)
+	}
 	for key, doc := range s.Documents[username] {
 		if key == slug || len(m.Warnings) >= 3 {
 			if doc.Live != "" {
