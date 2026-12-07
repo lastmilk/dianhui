@@ -93,6 +93,7 @@ type State struct {
 	WorkspaceInvites map[string]WorkspaceInvite
 	ProjectRoles     map[string]map[string]string
 	Histories        map[string][]HistoryRevision
+	Databases        map[string]map[string]UserDatabase
 	Queue            []Job
 	Running          *Job
 }
@@ -307,6 +308,9 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) error {
 		}
 		docs := s.Documents[sess.User]
 		if handled, err := a.workspaceAPI(w, r, s, sess.User, path, &out); handled {
+			return err
+		}
+		if handled, err := a.databaseAPI(w, r, s, sess.User, path, &out); handled {
 			return err
 		}
 		if handled, err := a.historyAPI(w, r, s, sess.User, path, &out); handled {
@@ -755,6 +759,15 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	owner, ok := strings.CutSuffix(host, "."+a.Domain)
+	if ok && validSlug(owner) && strings.HasPrefix(r.URL.Path, "/data/") {
+		shareSlug := strings.Trim(strings.TrimPrefix(r.URL.Path, "/data/"), "/")
+		if strings.Contains(shareSlug, "/") || !validSlug(shareSlug) {
+			http.NotFound(w, r)
+			return
+		}
+		a.publicDatabase(w, r, owner, shareSlug)
+		return
+	}
 	prefix, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
 	blog := r.URL.Path == "/" || prefix == blogSlug || blogPaths[prefix]
 	if !ok || !validSlug(owner) || (!blog && !validSlug(prefix)) || (r.Method != "GET" && r.Method != "HEAD") {
@@ -882,3 +895,4 @@ func main() {
 	server := &http.Server{Addr: env("DIANHUI_LISTEN", "127.0.0.1:8080"), Handler: a, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	log.Fatal(server.ListenAndServe())
 }
+
