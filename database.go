@@ -1,0 +1,591 @@
+package main
+
+import (
+	"encoding/csv"
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Databases are persisted in the existing transactional state document. Fields
+// have stable IDs so renaming a column never rewrites stored records.
+type UserDatabase struct {
+	ID, Name, Slug, Description, WorkspaceID string
+	Tables                                   []DBTable
+	PublicTables                             []string
+	Public                                   bool
+	CreatedAt, UpdatedAt                     time.Time
+}
+type DBTable struct {
+	ID, Name             string
+	Fields               []DBField
+	Rows                 []DBRecord
+	RowCount             int
+	CreatedAt, UpdatedAt time.Time
+}
+type DBField struct {
+	ID, Name, Type   string
+	Required, Unique bool
+	DefaultValue     string
+	Options          []string
+}
+type DBRecord struct {
+	ID                   string
+	Values               map[string]string
+	CreatedAt, UpdatedAt time.Time
+}
+
+func dbToken() string { return token()[:20] }
+func dbOwner(s *State, actor, id string) (UserDatabase, bool) {
+	d, ok := s.Databases[actor][id]
+	return d, ok
+}
+func dbRowsUsed(s *State, actor string) int {
+	total := 0
+	for _, d := range s.Databases[actor] {
+		for _, t := range d.Tables {
+			total += len(t.Rows)
+		}
+	}
+	return total
+}
+func dbMetadata(d UserDatabase) UserDatabase {
+	for i := range d.Tables {
+		d.Tables[i].RowCount = len(d.Tables[i].Rows)
+		d.Tables[i].Rows = []DBRecord{}
+	}
+	return d
+}
+func dbFieldType(t string) bool {
+	switch t {
+	case "text", "number", "date", "boolean", "email", "url", "choice":
+		return true
+	}
+	return false
+}
+func cleanFields(fields []DBField) error {
+	if len(fields) == 0 || len(fields) > 100 {
+		return bad(400, "每张表需要 1 至 100 个字段")
+	}
+	seen := map[string]bool{}
+	for i := range fields {
+		f := &fields[i]
+		f.Name = strings.TrimSpace(f.Name)
+		if f.Name == "" || len(f.Name) > 80 || !dbFieldType(f.Type) {
+			return bad(400, "字段名称或类型无效")
+		}
+		if f.ID == "" {
+			f.ID = dbToken()
+		}
+		if seen[f.ID] {
+			return bad(400, "字段标识重复")
+		}
+		seen[f.ID] = true
+		if f.Type == "choice" && len(f.Options) == 0 {
+			return bad(400, "单选字段至少需要一个选项")
+		}
+		if len(f.Options) > 100 {
+			return bad(400, "字段选项过多")
+		}
+	}
+	return nil
+}
+func validateRow(fields []DBField, values map[string]string, rows []DBRecord, except string) error {
+	for _, f := range fields {
+		v := strings.TrimSpace(values[f.ID])
+		if f.Required && v == "" {
+			return bad(400, "必填字段不能为空："+f.Name)
+		}
+		if len(v) > 10000 {
+			return bad(400, "单元格内容不能超过 10000 个字符")
+		}
+		if v != "" {
+			switch f.Type {
+			case "number":
+				if _, e := strconv.ParseFloat(v, 64); e != nil {
+					return bad(400, "数字格式无效："+f.Name)
+				}
+			case "boolean":
+				if v != "true" && v != "false" && v != "是" && v != "否" {
+					return bad(400, "布尔值请填写是/否")
+				}
+			case "choice":
+				found := false
+				for _, o := range f.Options {
+					if v == o {
+						found = true
+					}
+				}
+				if !found {
+					return bad(400, "选项值无效："+f.Name)
+				}
+			case "date":
+				if _,e:=time.Parse("2006-01-02",v); e!=nil { return bad(400,"日期格式请使用 YYYY-MM-DD："+f.Name) }
+			case "email":
+				if email(v)=="" { return bad(400,"邮箱格式无效："+f.Name) }
+			case "url":
+				u,e:=url.ParseRequestURI(v); if e!=nil || (u.Scheme!="http"&&u.Scheme!="https") || u.Host=="" { return bad(400,"网址格式无效："+f.Name) }
+			}
+		}
+		if f.Unique && v != "" {
+			for _, r := range rows {
+				if r.ID != except && r.Values[f.ID] == v {
+					return bad(409, "唯一字段已存在相同值："+f.Name)
+				}
+			}
+		}
+	}
+	return nil
+}
+func (a *App) databaseAPI(w http.ResponseWriter, r *http.Request, s *State, actor, path string, out *any) (bool, error) {
+	if path != "databases" && !strings.HasPrefix(path, "databases/") {
+		return false, nil
+	}
+	parts := strings.Split(path, "/")
+	now := time.Now().UTC()
+	if s.Databases[actor] == nil {
+		s.Databases[actor] = map[string]UserDatabase{}
+	}
+	if len(parts) == 1 {
+		switch r.Method {
+		case "GET":
+			list := make([]UserDatabase, 0, len(s.Databases[actor]))
+			for _, d := range s.Databases[actor] {
+				list = append(list, dbMetadata(d))
+			}
+			*out = list
+			return true, nil
+		case "POST":
+			var in struct{ Name, Slug, Description, WorkspaceID string }
+			if e := decode(w, r, &in); e != nil {
+				return true, e
+			}
+			in.Name = strings.TrimSpace(in.Name)
+			in.Slug = strings.ToLower(strings.TrimSpace(in.Slug))
+			if in.Name == "" || len(in.Name) > 100 || !validSlug(in.Slug) || len(s.Databases[actor]) >= 10 {
+				return true, bad(400, "数据库名称、地址或数量无效")
+			}
+			if in.WorkspaceID == "" {
+				for id, ws := range s.Workspaces {
+					if ws.Personal && ws.Owner == actor {
+						in.WorkspaceID = id
+						break
+					}
+				}
+			}
+			if !workspaceAllows(s, actor, in.WorkspaceID, "create") {
+				return true, bad(403, "没有此工作区的创建权限")
+			}
+			for _, d := range s.Databases[actor] {
+				if d.Slug == in.Slug {
+					return true, bad(409, "数据库地址已使用")
+				}
+			}
+			d := UserDatabase{ID: dbToken(), Name: in.Name, Slug: in.Slug, Description: strings.TrimSpace(in.Description), WorkspaceID: in.WorkspaceID, Tables: []DBTable{}, PublicTables: []string{}, CreatedAt: now, UpdatedAt: now}
+			s.Databases[actor][d.ID] = d
+			*out = dbMetadata(d)
+			return true, nil
+		default:
+			return true, bad(405, "不支持的请求方法")
+		}
+	}
+	d, ok := dbOwner(s, actor, parts[1])
+	if !ok {
+		return true, bad(404, "数据库不存在")
+	}
+	if !workspaceAllows(s, actor, d.WorkspaceID, "read") {
+		return true, bad(403, "没有访问权限")
+	}
+	if len(parts) == 2 {
+		switch r.Method {
+		case "GET":
+			*out = dbMetadata(d)
+			return true, nil
+		case "PUT":
+			if !workspaceAllows(s, actor, d.WorkspaceID, "write") {
+				return true, bad(403, "没有编辑权限")
+			}
+			var in struct{ Name, Description string }
+			if e := decode(w, r, &in); e != nil {
+				return true, e
+			}
+			if strings.TrimSpace(in.Name) == "" || len(in.Name) > 100 {
+				return true, bad(400, "数据库名称无效")
+			}
+			d.Name = strings.TrimSpace(in.Name)
+			d.Description = strings.TrimSpace(in.Description)
+			d.UpdatedAt = now
+			s.Databases[actor][d.ID] = d
+			*out = d
+			return true, nil
+		case "DELETE":
+			if !workspaceAllows(s, actor, d.WorkspaceID, "members") {
+				return true, bad(403, "只有工作区管理员可以删除")
+			}
+			delete(s.Databases[actor], d.ID)
+			return true, nil
+		}
+	}
+	if len(parts) == 3 && parts[2] == "sharing" && r.Method == "PUT" {
+		if !workspaceAllows(s, actor, d.WorkspaceID, "write") {
+			return true, bad(403, "没有编辑权限")
+		}
+		var in struct {
+			Public       bool
+			PublicTables []string
+		}
+		if e := decode(w, r, &in); e != nil {
+			return true, e
+		}
+		ids := map[string]bool{}
+		for _, t := range d.Tables {
+			ids[t.ID] = true
+		}
+		for _, id := range in.PublicTables {
+			if !ids[id] {
+				return true, bad(400, "公开表不存在")
+			}
+		}
+		d.Public = in.Public
+		d.PublicTables = in.PublicTables
+		d.UpdatedAt = now
+		s.Databases[actor][d.ID] = d
+		*out = d
+		return true, nil
+	}
+	if len(parts) < 3 || parts[2] != "tables" {
+		return true, bad(404, "接口不存在")
+	}
+	if len(parts) == 3 && r.Method == "POST" {
+		if !workspaceAllows(s, actor, d.WorkspaceID, "write") {
+			return true, bad(403, "没有编辑权限")
+		}
+		if len(d.Tables) >= 20 {
+			return true, bad(400, "每个数据库最多支持 20 张表")
+		}
+		var in DBTable
+		if e := decode(w, r, &in); e != nil {
+			return true, e
+		}
+		in.Name = strings.TrimSpace(in.Name)
+		if in.Name == "" || len(in.Name) > 100 {
+			return true, bad(400, "表名称无效")
+		}
+		if e := cleanFields(in.Fields); e != nil {
+			return true, e
+		}
+		in.ID = dbToken()
+		in.Rows = []DBRecord{}
+		in.CreatedAt = now
+		in.UpdatedAt = now
+		d.Tables = append(d.Tables, in)
+		d.UpdatedAt = now
+		s.Databases[actor][d.ID] = d
+		*out = in
+		return true, nil
+	}
+	if len(parts) < 4 {
+		return true, bad(404, "接口不存在")
+	}
+	if len(parts) < 4 {
+		return true, bad(404, "接口不存在")
+	}
+	ti := -1
+	for i := range d.Tables {
+		if d.Tables[i].ID == parts[3] {
+			ti = i
+		}
+	}
+	if ti < 0 {
+		return true, bad(404, "数据表不存在")
+	}
+	t := d.Tables[ti]
+	if len(parts) == 4 {
+		switch r.Method {
+		case "GET":
+			if len(t.Rows) > 500 {
+				t.Rows = t.Rows[:500]
+			}
+			*out = t
+			return true, nil
+		case "PUT":
+			if !workspaceAllows(s, actor, d.WorkspaceID, "write") {
+				return true, bad(403, "没有编辑权限")
+			}
+			var in DBTable
+			if e := decode(w, r, &in); e != nil {
+				return true, e
+			}
+			in.Name = strings.TrimSpace(in.Name)
+			if in.Name == "" || len(in.Name) > 100 {
+				return true, bad(400, "表名称无效")
+			}
+			if e := cleanFields(in.Fields); e != nil {
+				return true, e
+			}
+			for _, row := range t.Rows {
+				if e := validateRow(in.Fields, row.Values, nil, row.ID); e != nil {
+					return true, bad(409, "字段调整后已有记录不符合新结构："+e.Error())
+				}
+			}
+			t.Name = in.Name
+			t.Fields = in.Fields
+			t.UpdatedAt = now
+			d.Tables[ti] = t
+			d.UpdatedAt = now
+			s.Databases[actor][d.ID] = d
+			*out = t
+			return true, nil
+		case "DELETE":
+			if !workspaceAllows(s, actor, d.WorkspaceID, "write") {
+				return true, bad(403, "没有编辑权限")
+			}
+			d.Tables = append(d.Tables[:ti], d.Tables[ti+1:]...)
+			for i, id := range d.PublicTables {
+				if id == t.ID {
+					d.PublicTables = append(d.PublicTables[:i], d.PublicTables[i+1:]...)
+					break
+				}
+			}
+			s.Databases[actor][d.ID] = d
+			return true, nil
+		}
+	}
+	if len(parts) == 5 && parts[4] == "import" && r.Method == "POST" {
+		if !workspaceAllows(s, actor, d.WorkspaceID, "write") {
+			return true, bad(403, "没有编辑权限")
+		}
+		var in struct{ CSV string }
+		if e := decode(w, r, &in); e != nil {
+			return true, e
+		}
+		if len(in.CSV) > 4<<20 {
+			return true, bad(413, "CSV 文件不能超过 4 MiB")
+		}
+		cr := csv.NewReader(strings.NewReader(strings.TrimPrefix(in.CSV, "\ufeff")))
+		cr.FieldsPerRecord = -1
+		header, e := cr.Read()
+		if e != nil {
+			return true, bad(400, "CSV 文件缺少标题行")
+		}
+		mapping := make([]int, len(t.Fields))
+		for i := range mapping {
+			mapping[i] = -1
+		}
+		for j, h := range header {
+			for i, f := range t.Fields {
+				if strings.EqualFold(strings.TrimSpace(h), f.Name) {
+					mapping[i] = j
+				}
+			}
+		}
+		batch := []DBRecord{}
+		for {
+			record, e := cr.Read()
+			if e == io.EOF {
+				break
+			}
+			if e != nil {
+				return true, bad(400, "CSV 格式错误")
+			}
+			if len(batch) >= 2000 {
+				return true, bad(400, "单次最多导入 2000 行")
+			}
+			v := map[string]string{}
+			for i, f := range t.Fields {
+				if mapping[i] >= 0 && mapping[i] < len(record) {
+					v[f.ID] = record[mapping[i]]
+				} else {
+					v[f.ID] = f.DefaultValue
+				}
+			}
+			for _, old := range t.Rows {
+				if e := validateRow(t.Fields, v, append(t.Rows, batch...), ""); e != nil {
+					return true, fmt.Errorf("CSV 第 %d 行：%w", len(batch)+2, e)
+				}
+				_ = old
+			}
+			batch = append(batch, DBRecord{ID: dbToken(), Values: v, CreatedAt: now, UpdatedAt: now})
+		}
+		if len(t.Rows)+len(batch) > 2000 || dbRowsUsed(s, actor)+len(batch) > 50000 {
+			return true, bad(400, "每张表最多 2000 行，账户最多 50000 行")
+		}
+		t.Rows = append(t.Rows, batch...)
+		t.UpdatedAt = now
+		d.Tables[ti] = t
+		s.Databases[actor][d.ID] = d
+		*out = map[string]any{"Imported": len(batch)}
+		return true, nil
+	}
+	if len(parts) == 5 && parts[4] == "rows" {
+		if !workspaceAllows(s, actor, d.WorkspaceID, "read") {
+			return true, bad(403, "没有查看权限")
+		}
+		switch r.Method {
+		case "GET":
+			q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+			rows := []DBRecord{}
+			for _, row := range t.Rows {
+				match := q == ""
+				for _, v := range row.Values {
+					if strings.Contains(strings.ToLower(v), q) {
+						match = true
+					}
+				}
+				if match {
+					rows = append(rows, row)
+				}
+			}
+			*out = rows
+			return true, nil
+		case "POST":
+			if !workspaceAllows(s, actor, d.WorkspaceID, "write") {
+				return true, bad(403, "没有编辑权限")
+			}
+			var in struct{ Values map[string]string }
+			if e := decode(w, r, &in); e != nil {
+				return true, e
+			}
+			if len(t.Rows) >= 2000 || dbRowsUsed(s, actor) >= 50000 {
+				return true, bad(400, "每张表最多 2000 行，账户最多 50000 行")
+			}
+			if e := validateRow(t.Fields, in.Values, t.Rows, ""); e != nil {
+				return true, e
+			}
+			row := DBRecord{ID: dbToken(), Values: in.Values, CreatedAt: now, UpdatedAt: now}
+			t.Rows = append(t.Rows, row)
+			d.Tables[ti] = t
+			s.Databases[actor][d.ID] = d
+			*out = row
+			return true, nil
+		}
+	}
+	if len(parts) == 6 && parts[4] == "rows" {
+		if !workspaceAllows(s, actor, d.WorkspaceID, "write") {
+			return true, bad(403, "没有编辑权限")
+		}
+		ri := -1
+		for i := range t.Rows {
+			if t.Rows[i].ID == parts[5] {
+				ri = i
+			}
+		}
+		if ri < 0 {
+			return true, bad(404, "记录不存在")
+		}
+		switch r.Method {
+		case "PUT":
+			var in struct{ Values map[string]string }
+			if e := decode(w, r, &in); e != nil {
+				return true, e
+			}
+			if e := validateRow(t.Fields, in.Values, t.Rows, t.Rows[ri].ID); e != nil {
+				return true, e
+			}
+			t.Rows[ri].Values = in.Values
+			t.Rows[ri].UpdatedAt = now
+		case "DELETE":
+			t.Rows = append(t.Rows[:ri], t.Rows[ri+1:]...)
+		default:
+			return true, bad(405, "不支持的请求方法")
+		}
+		d.Tables[ti] = t
+		s.Databases[actor][d.ID] = d
+		return true, nil
+	}
+	return true, bad(404, "接口不存在")
+}
+
+func (a *App) publicDatabase(w http.ResponseWriter, r *http.Request, owner, slug string) {
+	if r.Method != "GET" && r.Method != "HEAD" {
+		http.Error(w, "method not allowed", 405)
+		return
+	}
+	var state []byte
+	if a.DB.QueryRowContext(r.Context(), "SELECT data FROM dianhui_state WHERE id=1").Scan(&state) != nil {
+		http.NotFound(w, r)
+		return
+	}
+	var s State
+	if json.Unmarshal(state, &s) != nil {
+		http.NotFound(w, r)
+		return
+	}
+	var d UserDatabase
+	for _, v := range s.Databases[owner] {
+		if v.Slug == slug && v.Public {
+			d = v
+			break
+		}
+	}
+	if d.ID == "" {
+		http.NotFound(w, r)
+		return
+	}
+	allowed := map[string]bool{}
+	for _, id := range d.PublicTables {
+		allowed[id] = true
+	}
+	tables := []DBTable{}
+	for _, t := range d.Tables {
+		if allowed[t.ID] {
+			tables = append(tables, t)
+		}
+	}
+	selected := ""
+	if len(tables) > 0 {
+		selected = tables[0].ID
+	}
+	for _, t := range tables {
+		if r.URL.Query().Get("table") == t.ID {
+			selected = t.ID
+		}
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	var current *DBTable
+	for i := range tables {
+		if tables[i].ID == selected {
+			current = &tables[i]
+		}
+	}
+	rows := []DBRecord{}
+	if current != nil {
+		for _, row := range current.Rows {
+			match := q == ""
+			for _, v := range row.Values {
+				if strings.Contains(strings.ToLower(v), strings.ToLower(q)) {
+					match = true
+				}
+			}
+			if match {
+				rows = append(rows, row)
+			}
+		}
+	}
+	if len(rows) > 200 {
+		rows = rows[:200]
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'")
+	if r.Method == "HEAD" {
+		return
+	}
+	publicDatabaseRender(w, d, tables, selected, q, current, rows)
+}
+func publicDatabaseRender(w io.Writer, d UserDatabase, tables []DBTable, selected, q string, t *DBTable, rows []DBRecord) {
+	type viewrow map[string]string
+	vr := []viewrow{}
+	for _, r := range rows {
+		vr = append(vr, viewrow(r.Values))
+	}
+	const tmpl = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.DB.Name}} · 数据查阅</title><style>body{font:16px system-ui,sans-serif;background:#f4f6fb;color:#182338;margin:0;padding:28px}main{max-width:1080px;margin:auto;background:white;border-radius:16px;padding:28px;box-shadow:0 8px 32px #18233812}h1{margin-top:0}form{display:flex;gap:10px;flex-wrap:wrap;margin:20px 0}input,select,button{font:inherit;padding:10px 12px;border:1px solid #ccd3e0;border-radius:8px}button{background:#2458d3;color:white;border:0}div{overflow:auto}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:12px;border-bottom:1px solid #e6e9f0;max-width:420px;word-break:break-word}th{background:#f8f9fc}p{color:#667085}</style><main><h1>{{.DB.Name}}</h1><p>{{.DB.Description}}</p><form method="get"><select name="table">{{range .Tables}}<option value="{{.ID}}" {{if eq .ID $.Selected}}selected{{end}}>{{.Name}}</option>{{end}}</select><input name="q" value="{{.Query}}" placeholder="查找记录"><button>搜索</button></form>{{if .Current}}<div><table><thead><tr>{{range .Current.Fields}}<th>{{.Name}}</th>{{end}}</tr></thead><tbody>{{range .Rows}}<tr>{{ $row := . }}{{range $.Current.Fields}}<td>{{index $row .ID}}</td>{{end}}</tr>{{else}}<tr><td colspan="20">没有找到记录</td></tr>{{end}}</tbody></table></div>{{else}}<p>暂未开放可查阅的数据表</p>{{end}}</main></html>`
+	template.Must(template.New("db").Funcs(template.FuncMap{"eq": func(a, b string) bool { return a == b }}).Parse(tmpl)).Execute(w, map[string]any{"DB": d, "Tables": tables, "Selected": selected, "Query": q, "Current": t, "Rows": vr})
+}
+
