@@ -922,12 +922,13 @@ class WorkspaceView extends StatelessWidget {
     );
   }
 
-  static const labels = ['全部内容', '文档站', '个人博客', '知识库'];
+  static const labels = ['全部内容', '文档站', '个人博客', '知识库', '数据库'];
   static const icons = [
     Icons.space_dashboard_outlined,
     Icons.description_outlined,
     Icons.auto_stories_outlined,
     Icons.library_books_outlined,
+    Icons.table_chart_outlined,
   ];
 
   Widget navigation(int i) => td.TButton(
@@ -1060,6 +1061,9 @@ class WorkspaceView extends StatelessWidget {
       );
 
   Widget projects(BuildContext context, bool wide) {
+    if (state.selection == 4)
+      return DatabaseManager(
+          api: state.api, username: state.user!, onChanged: state.refresh);
     final list = state.documents.where((doc) => switch (state.selection) {
           1 => doc['Kind'] != 'blog' &&
               doc['Kind'] != 'knowledge' &&
