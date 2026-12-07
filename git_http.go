@@ -309,7 +309,11 @@ func blocksMarkdown(blocks []Block) string {
 	for _, v := range blocks {
 		switch v.Kind {
 		case "heading":
-			fmt.Fprintf(&b, "## %s\n\n", v.Text)
+			level := v.Level
+			if level < 1 || level > 6 {
+				level = 2
+			}
+			fmt.Fprintf(&b, "%s %s\n\n", strings.Repeat("#", level), v.Text)
 		case "list":
 			fmt.Fprintf(&b, "- %s\n", v.Text)
 		case "code":
@@ -463,4 +467,3 @@ func (a *App) warnGit(actor, owner, slug, reason string) {
 		return nil
 	})
 }
-
