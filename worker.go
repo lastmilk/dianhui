@@ -39,6 +39,9 @@ func validateDraft(d Draft) error {
 		}
 		seen[p.Slug] = true
 		for _, b := range p.Blocks {
+			if b.Kind == "heading" && b.Level != 0 && (b.Level < 1 || b.Level > 6) {
+				return bad(400, "标题层级必须在 1 到 6 之间")
+			}
 			if len(b.Text) > 16384 {
 				return bad(400, "内容块超过 16 KiB")
 			}
@@ -131,7 +134,11 @@ func renderMarkdown(page Page, blog bool) string {
 	for _, b := range page.Blocks {
 		switch b.Kind {
 		case "heading":
-			fmt.Fprintf(&out, "## %s\n", safeInline(b.Text))
+			level := b.Level
+			if level < 1 || level > 6 {
+				level = 2
+			}
+			fmt.Fprintf(&out, "%s %s\n", strings.Repeat("#", level), safeInline(b.Text))
 		case "list":
 			for _, line := range strings.Split(b.Text, "\n") {
 				trimmed := strings.TrimSpace(line)
@@ -550,4 +557,3 @@ func (a *App) collectDeletedAssets() {
 		log.Printf("asset cleanup: %v", err)
 	}
 }
-
