@@ -145,10 +145,10 @@ const blogThemes = ['Mizuki', 'Fuwari', 'AstroPaper', 'AnZhiYU', 'PaperMod']
       <section id="downloads" class="frame section">
         <p class="eyebrow"><span></span> 多端使用</p>
         <h2>浏览器、桌面与移动端</h2>
-        <p class="lead">网页版会根据屏幕自动调整编辑布局；也可下载 Windows 客户端或 Android 安装包。</p>
+        <p class="lead">网页版会根据屏幕自动调整编辑布局；Android 安装包可直接下载，Windows 版本正在适配。</p>
         <div class="cards download-cards">
-          <n-card class="info-card" :bordered="false"><p class="card-label">Windows x64</p><h3>便携版</h3><p>首个客户端版本构建后，可在版本发布页下载 ZIP 并运行 dianhui.exe。</p><n-button tag="a" type="primary" href="https://github.com/lastmilk/dianhui/releases">查看 Windows 版本</n-button></n-card>
-          <n-card class="info-card" :bordered="false"><p class="card-label">Android</p><h3>APK 安装包</h3><p>首个签名 APK 发布后，可在版本发布页下载并安装。</p><n-button tag="a" type="primary" href="https://github.com/lastmilk/dianhui/releases">查看 Android 版本</n-button></n-card>
+          <n-card class="info-card" :bordered="false"><p class="card-label">Windows x64</p><h3>客户端适配中</h3><p>Windows 桌面版本正在准备；完成适配后会在此提供安装包。</p><n-button disabled>即将推出</n-button></n-card>
+          <n-card class="info-card" :bordered="false"><p class="card-label">Android</p><h3>APK 安装包</h3><p>下载签名安装包，安装后登录点汇文档账户即可使用。</p><n-button tag="a" type="primary" href="/downloads/dianhui-android.apk" download>下载 Android APK</n-button></n-card>
           <n-card class="info-card planned" :bordered="false"><p class="card-label">未来计划适配</p><h3>macOS 与 iOS</h3><p>这两个平台暂未提供安装包。</p><n-button disabled>敬请期待</n-button></n-card>
         </div>
       </section>
@@ -190,4 +190,3 @@ const blogThemes = ['Mizuki', 'Fuwari', 'AstroPaper', 'AnZhiYU', 'PaperMod']
     <footer class="frame footer"><a href="/" class="brand"><span class="mark" aria-hidden="true">点</span>点汇文档</a><a href="/app/">云端工作台 ↗</a></footer>
   </n-config-provider>
 </template>
-
