@@ -1,0 +1,93 @@
+name: Release desktop and Android clients
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build (for example v1.0.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Generate Windows runner
+        working-directory: client
+        run: flutter create --platforms=windows --project-name dianhui .
+      - name: Build Windows release
+        working-directory: client
+        run: flutter build windows --release
+      - name: Package portable application
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = 'client/build/windows/x64/runner/Release'
+          if (!(Test-Path "$source/dianhui.exe")) { throw 'Windows runner executable was not produced.' }
+          Compress-Archive -Path "$source/*" -DestinationPath 'dianhui-windows-x64.zip' -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dianhui-windows-x64
+          path: dianhui-windows-x64.zip
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Configure release signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$KEYSTORE_BASE64" || { echo 'ANDROID_KEYSTORE_BASE64 is not configured'; exit 1; }
+          test -n "$KEY_ALIAS" && test -n "$KEY_PASSWORD" && test -n "$STORE_PASSWORD" || { echo 'Android signing secrets are incomplete'; exit 1; }
+          mkdir -p "$RUNNER_TEMP/dianhui-signing"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/dianhui-signing/release.jks"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/dianhui-signing/release.jks" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          echo "ANDROID_STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
+      - name: Build signed Android APK
+        working-directory: client
+        run: flutter build apk --release
+      - name: Stage APK
+        run: cp client/build/app/outputs/flutter-apk/app-release.apk 'dianhui-android.apk'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dianhui-android
+          path: dianhui-android.apk
+
+  publish:
+    needs: [windows, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: release-assets/*
+          generate_release_notes: true
+
