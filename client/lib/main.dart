@@ -98,7 +98,8 @@ String blocksToMarkdown(List<Json> source) {
     final text = block['Text'] as String? ?? '';
     switch (block['Kind']) {
       case 'heading':
-        out.add('## $text');
+        final level = (block['Level'] as int? ?? 2).clamp(1, 6).toInt();
+        out.add('${List.filled(level, '#').join()} $text');
         break;
       case 'list':
         for (final line in text.split('\n')) {
@@ -188,11 +189,14 @@ List<Json> markdownToBlocks(String source) {
         });
         table.clear();
       }
-    } else if (RegExp(r'^#{1,3} ').hasMatch(line)) {
+    } else if (RegExp(r'^#{1,6}(?:[ \t]+|(?=\S))').hasMatch(line)) {
       flush();
+      final match =
+          RegExp(r'^(#{1,6})[ \t]*(.*?)[ \t]*#*[ \t]*$').firstMatch(line)!;
       result.add({
         'Kind': 'heading',
-        'Text': line.replaceFirst(RegExp(r'^#{1,3} '), ''),
+        'Text': match.group(2)!,
+        'Level': match.group(1)!.length,
         'URL': ''
       });
     } else if (RegExp(r'^!\[(.*?)\]\(dianhui-asset:([a-fA-F0-9-]+)\)$')
@@ -1250,7 +1254,25 @@ class _EditorState extends State<Editor> {
                   : Image.memory(bytes, semanticLabel: text);
             });
       case 'heading':
-        return Text(text, style: Theme.of(context).textTheme.titleLarge);
+        final level = (block['Level'] as int? ?? 2).clamp(1, 6).toInt();
+        final theme = Theme.of(context).textTheme;
+        final base = switch (level) {
+          1 => theme.headlineSmall,
+          2 => theme.titleLarge,
+          3 => theme.titleMedium,
+          4 => theme.titleSmall,
+          5 => theme.bodyLarge,
+          _ => theme.bodyMedium,
+        };
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 5),
+          child: Text(text,
+              style: base?.copyWith(
+                color: const Color(0xff1f2937),
+                fontWeight: FontWeight.w700,
+                decoration: TextDecoration.none,
+              )),
+        );
       case 'list':
         return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           for (final line in text.split('\n'))
@@ -1337,8 +1359,10 @@ class _EditorState extends State<Editor> {
     }
     if (offset < source.length)
       spans.add(TextSpan(text: source.substring(offset)));
-    return SelectableText.rich(
-        TextSpan(style: DefaultTextStyle.of(context).style, children: spans));
+    return SelectableText.rich(TextSpan(
+        style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+            color: const Color(0xff1f2937), decoration: TextDecoration.none),
+        children: spans));
   }
 
   @override
@@ -1408,7 +1432,12 @@ class _EditorState extends State<Editor> {
                         ]),
               ]),
           body: Column(children: [
-            if (busy || saving) const LinearProgressIndicator(),
+            SizedBox(
+              height: 2,
+              child: busy || saving
+                  ? const LinearProgressIndicator(minHeight: 2)
+                  : const SizedBox.shrink(),
+            ),
             if (error != null)
               ListTile(
                   title: Text(error!),
@@ -1518,4 +1547,3 @@ class _EditorState extends State<Editor> {
         ),
       );
 }
-
