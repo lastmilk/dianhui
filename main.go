@@ -25,11 +25,11 @@ import (
 
 type Block struct{ Kind, Text, URL string }
 type Page struct {
-	Slug, Title   string
-	Blocks        []Block
-	Nav           bool
-	Date, Summary string
-	Tags          []string
+	Slug, Title             string
+	Blocks                  []Block
+	Nav                     bool
+	Date, Summary, Category string
+	Tags                    []string
 }
 type Draft struct {
 	Title, Description, Color, Banner string
@@ -38,14 +38,32 @@ type Draft struct {
 }
 type Document struct {
 	ID, Slug                 string
+	Owner, WorkspaceID, Kind string
 	Draft                    Draft
 	Version                  int
 	Live, Previous, Status   string
 	LiveTitle, PreviousTitle string
 }
+type Workspace struct {
+	ID, Name, Owner string
+	Personal        bool
+	Members         map[string]string
+	CreatedAt       time.Time
+}
+type WorkspaceInvite struct {
+	ID, WorkspaceID, Email, Role, TokenHash string
+	Expires                                 time.Time
+}
+type HistoryRevision struct {
+	ID, Author, Source, Message string
+	Version                     int
+	Draft                       Draft
+	CreatedAt                   time.Time
+}
 type Account struct {
 	Username, Salt, Password string
 	PublicRegistration       bool
+	OnboardingCompleted      bool
 }
 type Invite struct {
 	Email   string
@@ -56,20 +74,24 @@ type Session struct {
 	Expires time.Time
 }
 type Job struct {
-	ID, User, Slug, Document string
-	Draft                    Draft
+	ID, User, Slug, Document, Kind string
+	Draft                          Draft
 }
 type State struct {
-	Accounts       map[string]Account
-	Invites        map[string]Invite
-	Sessions       map[string]Session
-	Documents      map[string]map[string]Document
-	GitCredentials map[string]GitCredential
-	MCPCredentials map[string]MCPCredential
-	Notices        map[string][]Notice
-	Moderation     map[string]ModerationState
-	Queue          []Job
-	Running        *Job
+	Accounts         map[string]Account
+	Invites          map[string]Invite
+	Sessions         map[string]Session
+	Documents        map[string]map[string]Document
+	GitCredentials   map[string]GitCredential
+	MCPCredentials   map[string]MCPCredential
+	Notices          map[string][]Notice
+	Moderation       map[string]ModerationState
+	Workspaces       map[string]Workspace
+	WorkspaceInvites map[string]WorkspaceInvite
+	ProjectRoles     map[string]map[string]string
+	Histories        map[string][]HistoryRevision
+	Queue            []Job
+	Running          *Job
 }
 type App struct {
 	DB                  *sql.DB
@@ -213,6 +235,7 @@ func (a *App) login(w http.ResponseWriter, r *http.Request, register bool) error
 			return bad(401, "邮箱或密码错误")
 		}
 		username = user.Username
+		ensurePersonalWorkspace(s, username)
 		for key, sess := range s.Sessions {
 			if time.Now().After(sess.Expires) {
 				delete(s.Sessions, key)
@@ -248,14 +271,23 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) error {
 	if key == "" {
 		return bad(401, "请登录")
 	}
-	if parts := strings.Split(path, "/"); len(parts) >= 3 && parts[0] == "documents" && parts[2] == "assets" {
-		if len(parts) == 3 {
-			return docAssets(a, w, r, key, parts[1])
+	if parts := strings.Split(path, "/"); len(parts) >= 3 && parts[0] == "documents" {
+		owner, slug, assetAt := "", "", -1
+		if len(parts) >= 3 && parts[2] == "assets" {
+			owner, slug, assetAt = "", parts[1], 2
 		}
-		if len(parts) == 4 && r.Method == "GET" {
-			return readAsset(a, w, r, key, parts[1], parts[3])
+		if len(parts) >= 4 && parts[3] == "assets" {
+			owner, slug, assetAt = parts[1], parts[2], 3
 		}
-		return bad(404, "接口不存在")
+		if assetAt >= 0 {
+			if len(parts) == assetAt+1 {
+				return docAssets(a, w, r, key, owner, slug)
+			}
+			if len(parts) == assetAt+2 && r.Method == "GET" {
+				return readAsset(a, w, r, key, owner, slug, parts[assetAt+1])
+			}
+			return bad(404, "接口不存在")
+		}
 	}
 	var out any
 	access := a.update
@@ -271,6 +303,12 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) error {
 			return bad(401, "请登录")
 		}
 		docs := s.Documents[sess.User]
+		if handled, err := a.workspaceAPI(w, r, s, sess.User, path, &out); handled {
+			return err
+		}
+		if handled, err := a.historyAPI(w, r, s, sess.User, path, &out); handled {
+			return err
+		}
 		switch {
 		case path == "me" && r.Method == "GET":
 			if !s.Moderation[sess.User].GitLockedDown {
@@ -285,7 +323,7 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) error {
 					addNotice(s, sess.User, "git_security", "Git 源码访问默认兼容邮箱前缀与账户密码，并拥有完整权限。请尽快在个人中心创建专用 Git 账户并按项目配置权限。")
 				}
 			}
-			used, usageErr := accountUsage(a, r.Context(), sess.User, docs)
+			used, usageErr := accountUsage(a, r.Context(), sess.User, docs, s.Histories)
 			if usageErr != nil {
 				return usageErr
 			}
@@ -294,7 +332,8 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) error {
 			if !m.SuspendedUntil.IsZero() {
 				suspended = m.SuspendedUntil
 			}
-			out = map[string]any{"Username": sess.User, "SiteLimit": s.siteLimit(sess.User), "UsedBytes": used, "QuotaBytes": accountQuotaBytes(), "GitConfigured": s.GitCredentials[sess.User].Username != "", "LegacyGitAccess": !m.GitLockedDown, "MCPConfigured": s.MCPCredentials[sess.User].Hash != "", "AttestationRequired": m.AttestationRequired, "WarningCount30Days": len(recentWarnings(m, time.Now().UTC())), "SuspendedUntil": suspended}
+			account := s.Accounts[findAccountEmail(s, sess.User)]
+			out = map[string]any{"Username": sess.User, "SiteLimit": s.siteLimit(sess.User), "UsedBytes": used, "QuotaBytes": accountQuotaBytes(), "GitConfigured": s.GitCredentials[sess.User].Username != "", "LegacyGitAccess": !m.GitLockedDown, "MCPConfigured": s.MCPCredentials[sess.User].Hash != "", "AttestationRequired": m.AttestationRequired, "WarningCount30Days": len(recentWarnings(m, time.Now().UTC())), "SuspendedUntil": suspended, "OnboardingCompleted": account.OnboardingCompleted}
 		case path == "git/credentials":
 			return a.gitSettings(w, r, s, sess.User, "credentials", &out)
 		case path == "mcp/token":
@@ -325,9 +364,22 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) error {
 			s.Moderation[sess.User] = m
 			addNotice(s, sess.User, "attestation_signed", "安全使用保证书已签署。若账号仍处于 7 日冻结期，冻结到期后可恢复发布。")
 			out = map[string]any{"Accepted": true, "SuspendedUntil": m.SuspendedUntil}
+		case path == "me/onboarding" && r.Method == "POST":
+			for address, account := range s.Accounts {
+				if account.Username == sess.User {
+					account.OnboardingCompleted = true
+					s.Accounts[address] = account
+				}
+			}
+			out = map[string]any{"Completed": true}
 		case path == "logout" && r.Method == "POST":
 			delete(s.Sessions, key)
 		case path == "me" && r.Method == "DELETE":
+			for _, workspace := range s.Workspaces {
+				if !workspace.Personal && workspace.Owner == sess.User {
+					return bad(409, "请先将你拥有的团队工作区转让给其他成员，再删除账户")
+				}
+			}
 			delete(s.GitCredentials, sess.User)
 			delete(s.MCPCredentials, sess.User)
 			delete(s.Notices, sess.User)
@@ -346,43 +398,53 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) error {
 			// Reserve retired hostnames to prevent takeover of existing links.
 			s.Documents[sess.User] = map[string]Document{}
 		case path == "documents" && r.Method == "GET":
-			list := make([]Document, 0, len(docs))
-			for _, doc := range docs {
-				list = append(list, doc)
-			}
-			out = list
+			out = accessibleProjects(s, sess.User)
 		case path == "documents" && r.Method == "POST":
 			var in struct {
-				Slug  string
-				Draft Draft
+				Slug, Kind, WorkspaceID string
+				Draft                   Draft
 			}
 			if err := decode(w, r, &in); err != nil {
 				return err
 			}
+			workspaceID := in.WorkspaceID
+			if workspaceID == "" {
+				workspaceID = personalWorkspaceID(sess.User)
+			}
+			ws, ok := s.Workspaces[workspaceID]
+			if !ok || !workspaceAllows(s, sess.User, workspaceID, "create") {
+				return bad(403, "没有在此工作区创建项目的权限")
+			}
+			owner := ws.Owner
 			blog := in.Draft.Theme != ""
 			if blog {
 				in.Slug = blogSlug
 			} else if !validSlug(in.Slug) {
 				return bad(400, "文档地址名称无效")
 			}
-			if _, exists := docs[in.Slug]; exists {
+			ownerDocs := s.Documents[owner]
+			if ownerDocs == nil {
+				ownerDocs = map[string]Document{}
+				s.Documents[owner] = ownerDocs
+			}
+			if _, exists := ownerDocs[in.Slug]; exists {
 				if blog {
 					return bad(409, "每个账户只能创建一个个人博客")
 				}
 				return bad(409, "文档地址已使用")
 			}
 			if blog {
-				for slug, doc := range docs {
+				for slug, doc := range ownerDocs {
 					if doc.Live != "" && blogPaths[slug] {
 						return bad(409, "请先下线占用博客主题路径的文档站")
 					}
 				}
 			}
-			documentCount := len(docs)
-			if _, hasBlog := docs[blogSlug]; hasBlog {
+			documentCount := len(ownerDocs)
+			if _, hasBlog := ownerDocs[blogSlug]; hasBlog {
 				documentCount--
 			}
-			if !blog && s.siteLimit(sess.User) > 0 && documentCount >= 5 {
+			if !blog && s.siteLimit(owner) > 0 && documentCount >= 5 {
 				return bad(429, "普通账户最多保留 5 个站点项目，请删除不再使用的项目")
 			}
 			if err := validateDraft(in.Draft); err != nil {
@@ -391,11 +453,24 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) error {
 			if err := checkDraftQuota(in.Draft); err != nil {
 				return err
 			}
-			if err := checkAccountDraftQuota(a, r.Context(), sess.User, docs, Draft{}, in.Draft); err != nil {
+			if in.Kind == "" {
+				in.Kind = "document"
+			}
+			if in.Kind != "document" && in.Kind != "blog" && in.Kind != "knowledge" {
+				return bad(400, "项目类型无效")
+			}
+			if blog {
+				in.Kind = "blog"
+			}
+			if in.Kind == "blog" && !blog {
+				return bad(400, "博客主题不能为空")
+			}
+			doc := Document{ID: token(), Slug: in.Slug, Owner: owner, WorkspaceID: workspaceID, Kind: in.Kind, Draft: in.Draft, Version: 1, Status: "draft"}
+			ownerDocs[in.Slug] = doc
+			recordHistory(s, owner, in.Slug, sess.User, "create", "项目初始版本", doc.Version, doc.Draft)
+			if err := checkAccountDraftQuota(a, r.Context(), owner, ownerDocs, Draft{}, in.Draft, s.Histories); err != nil {
 				return err
 			}
-			doc := Document{ID: token(), Slug: in.Slug, Draft: in.Draft, Version: 1, Status: "draft"}
-			docs[in.Slug] = doc
 			out = doc
 		case strings.HasPrefix(path, "documents/"):
 			doc, err := a.document(w, r, s, sess.User, strings.Split(path, "/"))
@@ -423,17 +498,35 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (a *App) document(w http.ResponseWriter, r *http.Request, s *State, user string, parts []string) (*Document, error) {
-	docs := s.Documents[user]
-	doc, ok := docs[parts[1]]
+	owner, slug, tail := user, parts[1], 2
+	if len(parts) >= 3 && parts[2] != "publish" && parts[2] != "unpublish" && parts[2] != "rollback" && parts[2] != "assets" {
+		owner, slug, tail = parts[1], parts[2], 3
+	}
+	docs := s.Documents[owner]
+	doc, ok := docs[slug]
 	if !ok {
 		return nil, bad(404, "文档不存在")
 	}
+	if doc.Owner == "" {
+		doc.Owner = owner
+	}
+	if doc.WorkspaceID == "" {
+		doc.WorkspaceID = personalWorkspaceID(owner)
+	}
 	switch {
-	case len(parts) == 2 && r.Method == "GET":
-	case len(parts) == 2 && r.Method == "PUT":
+	case len(parts) == tail && r.Method == "GET":
+		if !projectPermission(s, user, owner, slug, "read") {
+			return nil, bad(404, "文档不存在")
+		}
+	case len(parts) == tail && r.Method == "PUT":
+		if !projectPermission(s, user, owner, slug, "write") {
+			return nil, bad(403, "没有编辑项目的权限")
+		}
 		var in struct {
 			Version int
 			Draft   Draft
+			Source  string
+			Message string
 		}
 		if err := decode(w, r, &in); err != nil {
 			return nil, err
@@ -441,7 +534,7 @@ func (a *App) document(w http.ResponseWriter, r *http.Request, s *State, user st
 		if doc.Version != in.Version {
 			return nil, bad(409, "草稿已在其他设备更新")
 		}
-		if (doc.Slug == blogSlug) != (in.Draft.Theme != "") {
+		if (doc.Kind == "blog" || doc.Slug == blogSlug) != (in.Draft.Theme != "") {
 			return nil, bad(400, "站点类型不可修改")
 		}
 		if err := validateDraft(in.Draft); err != nil {
@@ -450,23 +543,39 @@ func (a *App) document(w http.ResponseWriter, r *http.Request, s *State, user st
 		if err := checkDraftQuota(in.Draft); err != nil {
 			return nil, err
 		}
-		if err := checkAccountDraftQuota(a, r.Context(), user, docs, doc.Draft, in.Draft); err != nil {
+		source := in.Source
+		if source != "manual" && source != "autosave" && source != "git" && source != "mcp" {
+			source = "save"
+		}
+		recordHistory(s, owner, slug, user, source, strings.TrimSpace(in.Message), doc.Version, doc.Draft)
+		if err := checkAccountDraftQuota(a, r.Context(), owner, docs, doc.Draft, in.Draft, s.Histories); err != nil {
 			return nil, err
 		}
 		doc.Draft = in.Draft
 		doc.Version++
-	case len(parts) == 2 && r.Method == "DELETE":
-		s.cancel(user, doc.Slug)
+	case len(parts) == tail && r.Method == "DELETE":
+		if !projectPermission(s, user, owner, slug, "admin") {
+			return nil, bad(403, "只有项目管理员可以删除项目")
+		}
+		s.cancel(owner, doc.Slug)
 		delete(docs, doc.Slug)
-		credential := s.GitCredentials[user]
+		delete(s.Histories, projectKey(owner, slug))
+		delete(s.ProjectRoles, projectKey(owner, slug))
+		credential := s.GitCredentials[owner]
 		delete(credential.Scopes, doc.Slug)
-		s.GitCredentials[user] = credential
-		_ = os.RemoveAll(filepath.Join(a.Root, "git", user, doc.Slug+".git"))
+		s.GitCredentials[owner] = credential
+		_ = os.RemoveAll(filepath.Join(a.Root, "git", owner, doc.Slug+".git"))
 		return nil, nil
-	case len(parts) == 3 && r.Method == "POST":
-		switch parts[2] {
+	case len(parts) == tail+1 && r.Method == "POST":
+		switch parts[tail] {
 		case "publish":
+			if !projectPermission(s, user, owner, slug, "publish") {
+				return nil, bad(403, "没有发布项目的权限")
+			}
 			if err := publicationAllowed(s, user); err != nil {
+				return nil, err
+			}
+			if err := publicationAllowed(s, owner); err != nil {
 				return nil, err
 			}
 			var in struct{ Version int }
@@ -477,11 +586,11 @@ func (a *App) document(w http.ResponseWriter, r *http.Request, s *State, user st
 				return nil, bad(409, "草稿已在其他设备更新")
 			}
 			if doc.Slug != blogSlug && blogPaths[doc.Slug] {
-				if blog, ok := s.Documents[user][blogSlug]; ok && blog.Live != "" {
+				if blog, ok := s.Documents[owner][blogSlug]; ok && blog.Live != "" {
 					return nil, bad(409, "文档地址与个人博客主题路径冲突")
 				}
 			}
-			if err := s.checkDeploymentLimit(user, doc); err != nil {
+			if err := s.checkDeploymentLimit(owner, doc); err != nil {
 				return nil, err
 			}
 			if !storageAvailable(a.Root) {
@@ -490,18 +599,21 @@ func (a *App) document(w http.ResponseWriter, r *http.Request, s *State, user st
 			if len(s.Queue) >= 10 {
 				return nil, bad(429, "发布队列已满")
 			}
-			if s.Running != nil && s.Running.User == user {
+			if s.Running != nil && s.Running.User == owner {
 				return nil, bad(429, "已有正在构建的任务")
 			}
 			for _, j := range s.Queue {
-				if j.User == user {
+				if j.User == owner {
 					return nil, bad(429, "已有等待构建的任务")
 				}
 			}
-			s.Queue = append(s.Queue, Job{ID: token(), User: user, Slug: doc.Slug, Document: doc.ID, Draft: doc.Draft})
+			s.Queue = append(s.Queue, Job{ID: token(), User: owner, Slug: doc.Slug, Document: doc.ID, Kind: doc.Kind, Draft: doc.Draft})
 			doc.Status = "queued"
 		case "unpublish":
-			s.cancel(user, doc.Slug)
+			if !projectPermission(s, user, owner, slug, "publish") {
+				return nil, bad(403, "没有下线项目的权限")
+			}
+			s.cancel(owner, doc.Slug)
 			if doc.Live != "" {
 				doc.Previous = doc.Live
 				doc.PreviousTitle = doc.LiveTitle
@@ -510,16 +622,22 @@ func (a *App) document(w http.ResponseWriter, r *http.Request, s *State, user st
 			doc.LiveTitle = ""
 			doc.Status = "draft"
 		case "rollback":
+			if !projectPermission(s, user, owner, slug, "publish") {
+				return nil, bad(403, "没有发布项目的权限")
+			}
 			if err := publicationAllowed(s, user); err != nil {
+				return nil, err
+			}
+			if err := publicationAllowed(s, owner); err != nil {
 				return nil, err
 			}
 			if doc.Previous == "" {
 				return nil, bad(409, "没有可恢复的版本")
 			}
-			if err := s.checkDeploymentLimit(user, doc); err != nil {
+			if err := s.checkDeploymentLimit(owner, doc); err != nil {
 				return nil, err
 			}
-			s.cancel(user, doc.Slug)
+			s.cancel(owner, doc.Slug)
 			doc.Live, doc.Previous = doc.Previous, doc.Live
 			doc.LiveTitle, doc.PreviousTitle = doc.PreviousTitle, doc.LiveTitle
 			doc.Status = "published"
@@ -761,3 +879,4 @@ func main() {
 	server := &http.Server{Addr: env("DIANHUI_LISTEN", "127.0.0.1:8080"), Handler: a, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	log.Fatal(server.ListenAndServe())
 }
+
