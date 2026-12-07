@@ -12,6 +12,7 @@ import 'package:http/http.dart' as http;
 import 'package:tdesign_flutter/tdesign_flutter.dart' as td;
 
 part 'workspace_ui.dart';
+part 'database_ui.dart';
 
 void main() => runApp(const Dianhui());
 
@@ -269,6 +270,7 @@ class _WorkspaceState extends State<Workspace> {
   int selection = 0;
   List<Json> documents = [];
   List<Json> workspaces = [];
+  List<Json> databases = [];
   String? activeWorkspaceId;
 
   @override
@@ -304,6 +306,7 @@ class _WorkspaceState extends State<Workspace> {
     documents = result.cast<Json>()
       ..sort((a, b) => (a['Slug'] as String).compareTo(b['Slug'] as String));
     workspaces = (await api.call('GET', 'workspaces') as List).cast<Json>();
+    databases = (await api.call('GET', 'databases') as List).cast<Json>();
     if (!workspaces.any((w) => w['ID'] == activeWorkspaceId)) {
       final personal = workspaces.where((w) => w['Personal'] == true);
       final selected = personal.isNotEmpty
@@ -1547,3 +1550,4 @@ class _EditorState extends State<Editor> {
         ),
       );
 }
+
