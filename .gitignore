@@ -13,5 +13,9 @@
 /client/.flutter-plugins-dependencies
 /.gocache/
 **/local.properties
+client/android/key.properties
+client/android/*.jks
+client/android/*.keystore
 **/Generated.xcconfig
 **/flutter_export_environment.sh
+
