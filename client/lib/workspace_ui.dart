@@ -62,6 +62,448 @@ class PersonalCenter extends StatefulWidget {
   State<PersonalCenter> createState() => _PersonalCenterState();
 }
 
+class UsageGuide extends StatefulWidget {
+  const UsageGuide({super.key, required this.api, this.firstRun = false});
+  final Api api;
+  final bool firstRun;
+  @override
+  State<UsageGuide> createState() => _UsageGuideState();
+}
+
+class _UsageGuideState extends State<UsageGuide> {
+  int page = 0;
+  bool saving = false;
+  static const guide = [
+    ('创建内容', '在工作区创建文档站、个人博客或知识库。知识库可以加入分类、文章和标签。'),
+    ('编辑与预览', '选择左侧文件开始写作。使用格式工具栏插入标题、列表、链接、图片、表格和代码块；属性面板可调整标题、简介与主题。'),
+    ('历史版本', '编辑器的“历史版本”可预览历史草稿并恢复。恢复会生成新版本，不会自动覆盖已发布的网站。'),
+    ('发布与协作', '发布者可以发布团队项目。工作区成员角色控制查看、编辑和发布权限；公开读者只能看到已发布内容。'),
+  ];
+
+  Future<void> finish() async {
+    if (saving) return;
+    setState(() => saving = true);
+    try {
+      if (widget.firstRun) await widget.api.call('POST', 'me/onboarding', {});
+    } catch (_) {}
+    if (mounted) Navigator.pop(context);
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: Text(widget.firstRun ? '欢迎使用点汇文档' : '使用指南')),
+        body: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 720),
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (widget.firstRun)
+                      const Text('几步完成第一次发布，也可以稍后从帮助入口重新查看。'),
+                    const SizedBox(height: 18),
+                    Expanded(
+                        child: ListView(children: [
+                      for (var i = 0; i < guide.length; i++)
+                        Card(
+                            child: ListTile(
+                          leading: CircleAvatar(child: Text('${i + 1}')),
+                          title: Text(guide[i].$1),
+                          subtitle: Padding(
+                              padding: const EdgeInsets.only(top: 6),
+                              child: Text(guide[i].$2)),
+                          selected: i == page,
+                          onTap: () => setState(() => page = i),
+                        )),
+                      const Card(
+                          child: Padding(
+                              padding: EdgeInsets.all(18),
+                              child: Text(
+                                  '知识库使用建议：先创建分类，再为每篇文章填写标题、摘要和标签。公开发布后读者可以搜索已发布文章。'))),
+                      const Card(
+                          child: Padding(
+                              padding: EdgeInsets.all(18),
+                              child: Text(
+                                  'Git 与 MCP：在个人中心为账户创建专用凭据；Git 权限可按项目配置，MCP 工具会遵循工作区和项目角色。'))),
+                    ])),
+                    Row(children: [
+                      if (widget.firstRun)
+                        TextButton(onPressed: finish, child: const Text('跳过')),
+                      const Spacer(),
+                      if (page > 0)
+                        TextButton(
+                            onPressed: () => setState(() => page--),
+                            child: const Text('上一步')),
+                      FilledButton(
+                          onPressed: saving
+                              ? null
+                              : (page == guide.length - 1
+                                  ? finish
+                                  : () => setState(() => page++)),
+                          child: Text(page == guide.length - 1 ? '完成' : '下一步')),
+                    ]),
+                  ]),
+            ),
+          ),
+        ),
+      );
+}
+
+class WorkspaceManager extends StatefulWidget {
+  const WorkspaceManager(
+      {super.key, required this.api, required this.username});
+  final Api api;
+  final String username;
+  @override
+  State<WorkspaceManager> createState() => _WorkspaceManagerState();
+}
+
+class _WorkspaceManagerState extends State<WorkspaceManager> {
+  List<Json> workspaces = [];
+  List<Json> projects = [];
+  String? selected;
+  bool busy = false;
+  String? error;
+  Json? get workspace {
+    for (final item in workspaces) {
+      if (item['ID'] == selected) return item;
+    }
+    return null;
+  }
+
+  String get myRole {
+    for (final member
+        in (workspace?['Members'] as List? ?? const []).cast<Json>()) {
+      if (member['User'] == widget.username)
+        return member['Role'] as String? ?? '';
+    }
+    return '';
+  }
+
+  bool get canManage => myRole == 'owner' || myRole == 'admin';
+
+  @override
+  void initState() {
+    super.initState();
+    load();
+  }
+
+  Future<void> load() async {
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    try {
+      workspaces =
+          (await widget.api.call('GET', 'workspaces') as List).cast<Json>();
+      projects =
+          (await widget.api.call('GET', 'documents') as List).cast<Json>();
+      if (!workspaces.any((w) => w['ID'] == selected))
+        selected = workspaces.isEmpty ? null : workspaces.first['ID'] as String;
+    } catch (e) {
+      error = errorText(e);
+    }
+    if (mounted) setState(() => busy = false);
+  }
+
+  Future<void> createWorkspace() async {
+    final values = await fields(context, '创建团队工作区', [('工作区名称', '')]);
+    if (values == null || values.first.trim().isEmpty) return;
+    try {
+      final created = await widget.api
+          .call('POST', 'workspaces', {'Name': values.first.trim()}) as Json;
+      selected = created['ID'] as String;
+      await load();
+    } catch (e) {
+      setState(() => error = errorText(e));
+    }
+  }
+
+  Future<void> invite() async {
+    if (workspace == null) return;
+    final emailController = TextEditingController();
+    var role = 'editor';
+    final result = await showDialog<bool>(
+        context: context,
+        builder: (context) => StatefulBuilder(
+            builder: (context, refresh) => AlertDialog(
+                  title: const Text('邀请协作者'),
+                  content: Column(mainAxisSize: MainAxisSize.min, children: [
+                    TextField(
+                        controller: emailController,
+                        keyboardType: TextInputType.emailAddress,
+                        decoration: const InputDecoration(labelText: '账户邮箱')),
+                    DropdownButtonFormField<String>(
+                        initialValue: role,
+                        decoration: const InputDecoration(labelText: '工作区角色'),
+                        items: const [
+                          DropdownMenuItem(value: 'viewer', child: Text('只读者')),
+                          DropdownMenuItem(value: 'editor', child: Text('编辑者')),
+                          DropdownMenuItem(
+                              value: 'publisher', child: Text('发布者'))
+                        ],
+                        onChanged: (v) => refresh(() => role = v ?? 'editor')),
+                  ]),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(context, false),
+                        child: const Text('取消')),
+                    FilledButton(
+                        onPressed: () => Navigator.pop(context, true),
+                        child: const Text('生成邀请'))
+                  ],
+                )));
+    if (result != true) {
+      emailController.dispose();
+      return;
+    }
+    try {
+      final created = await widget.api.call(
+          'POST',
+          'workspaces/$selected/invites',
+          {'Email': emailController.text.trim(), 'Role': role}) as Json;
+      if (mounted)
+        await showDialog<void>(
+            context: context,
+            builder: (_) => AlertDialog(
+                    title: const Text('邀请已生成'),
+                    content: SelectableText(
+                        '将以下邀请码发给受邀者。邀请绑定邮箱并在 48 小时后过期：\n\n${created['Code']}'),
+                    actions: [
+                      TextButton(
+                          onPressed: () {
+                            Clipboard.setData(
+                                ClipboardData(text: created['Code'] as String));
+                            Navigator.pop(context);
+                          },
+                          child: const Text('复制邀请码')),
+                      FilledButton(
+                          onPressed: () => Navigator.pop(context),
+                          child: const Text('关闭'))
+                    ]));
+      await load();
+    } catch (e) {
+      setState(() => error = errorText(e));
+    }
+    emailController.dispose();
+  }
+
+  Future<void> acceptInvite() async {
+    final values = await fields(context, '接受工作区邀请', [('邀请码', '')]);
+    if (values == null || values.first.trim().isEmpty) return;
+    try {
+      await widget.api.call(
+          'POST', 'workspace-invites/accept', {'Code': values.first.trim()});
+      await load();
+    } catch (e) {
+      setState(() => error = errorText(e));
+    }
+  }
+
+  Future<void> removeMember(Json member) async {
+    final name = member['User'] as String;
+    if (!await confirm(context, '移除成员', '移除 $name 后，他将失去此工作区内容访问权限。')) return;
+    try {
+      await widget.api.call('DELETE', 'workspaces/$selected/members/$name');
+      await load();
+    } catch (e) {
+      setState(() => error = errorText(e));
+    }
+  }
+
+  Future<void> changeRole(Json member) async {
+    final name = member['User'] as String;
+    final role = await showDialog<String>(
+        context: context,
+        builder: (context) =>
+            SimpleDialog(title: Text('设置 $name 的角色'), children: [
+              for (final item in const {
+                'admin': '管理员',
+                'publisher': '发布者',
+                'editor': '编辑者',
+                'viewer': '只读者'
+              }.entries)
+                SimpleDialogOption(
+                    onPressed: () => Navigator.pop(context, item.key),
+                    child: Text(item.value)),
+            ]));
+    if (role == null) return;
+    try {
+      await widget.api
+          .call('PUT', 'workspaces/$selected/members/$name', {'Role': role});
+      await load();
+    } catch (e) {
+      setState(() => error = errorText(e));
+    }
+  }
+
+  Future<void> projectPermissions(Json project) async {
+    final owner = project['Owner'] as String? ?? widget.username;
+    final slug = project['Slug'] as String;
+    final roles = <Json>[];
+    try {
+      roles.addAll((await widget.api
+              .call('GET', 'projects/$owner/$slug/permissions') as List)
+          .cast<Json>());
+    } catch (e) {
+      setState(() => error = errorText(e));
+      return;
+    }
+    if (!mounted) return;
+    final person = TextEditingController();
+    var role = 'viewer';
+    await showDialog<void>(
+        context: context,
+        builder: (context) => StatefulBuilder(
+            builder: (context, refresh) => AlertDialog(
+                  title: Text('项目权限 · ${project['Draft']['Title']}'),
+                  content: SizedBox(
+                      width: 460,
+                      child: Column(mainAxisSize: MainAxisSize.min, children: [
+                        for (final item in roles)
+                          ListTile(
+                              title: Text(item['User'] as String),
+                              subtitle: Text(item['Role'] as String),
+                              trailing: IconButton(
+                                  tooltip: '移除项目权限',
+                                  icon: const Icon(Icons.remove_circle_outline),
+                                  onPressed: () async {
+                                    await widget.api.call(
+                                        'PUT',
+                                        'projects/$owner/$slug/permissions',
+                                        {'User': item['User'], 'Role': ''});
+                                    roles.remove(item);
+                                    refresh(() {});
+                                  })),
+                        TextField(
+                            controller: person,
+                            decoration:
+                                const InputDecoration(labelText: '成员用户名')),
+                        DropdownButtonFormField<String>(
+                            initialValue: role,
+                            decoration:
+                                const InputDecoration(labelText: '项目角色'),
+                            items: const [
+                              DropdownMenuItem(
+                                  value: 'viewer', child: Text('只读者')),
+                              DropdownMenuItem(
+                                  value: 'editor', child: Text('编辑者')),
+                              DropdownMenuItem(
+                                  value: 'publisher', child: Text('发布者'))
+                            ],
+                            onChanged: (v) =>
+                                refresh(() => role = v ?? 'viewer')),
+                      ])),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(context),
+                        child: const Text('关闭')),
+                    FilledButton(
+                        onPressed: () async {
+                          try {
+                            await widget.api.call(
+                                'PUT',
+                                'projects/$owner/$slug/permissions',
+                                {'User': person.text.trim(), 'Role': role});
+                            if (context.mounted) Navigator.pop(context);
+                          } catch (e) {
+                            if (mounted) setState(() => error = errorText(e));
+                          }
+                        },
+                        child: const Text('保存授权'))
+                  ],
+                )));
+    person.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('团队与访问控制'), actions: [
+          IconButton(
+              onPressed: load, tooltip: '刷新', icon: const Icon(Icons.refresh))
+        ]),
+        body: busy
+            ? const Center(child: CircularProgressIndicator())
+            : ListView(padding: const EdgeInsets.all(18), children: [
+                if (error != null) ListTile(title: Text(error!)),
+                Wrap(spacing: 8, children: [
+                  FilledButton.icon(
+                      onPressed: createWorkspace,
+                      icon: const Icon(Icons.group_add_outlined),
+                      label: const Text('创建工作区')),
+                  OutlinedButton.icon(
+                      onPressed: acceptInvite,
+                      icon: const Icon(Icons.mail_outline),
+                      label: const Text('接受邀请码'))
+                ]),
+                const SizedBox(height: 16),
+                if (workspaces.isEmpty)
+                  const Card(child: ListTile(title: Text('尚无工作区'))),
+                for (final ws in workspaces)
+                  Card(
+                      child: ExpansionTile(
+                    initiallyExpanded: ws['ID'] == selected,
+                    onExpansionChanged: (open) {
+                      if (open) setState(() => selected = ws['ID'] as String);
+                    },
+                    leading: Icon(ws['Personal'] == true
+                        ? Icons.person_outline
+                        : Icons.groups_2_outlined),
+                    title: Text(ws['Name'] as String),
+                    subtitle: Text(
+                        '所有者：${ws['Owner']} · 我的角色：${(ws['ID'] == selected) ? myRole : ''}'),
+                    children: [
+                      if (ws['Personal'] != true &&
+                          (ws['ID'] == selected) &&
+                          canManage)
+                        Align(
+                            alignment: Alignment.centerLeft,
+                            child: TextButton.icon(
+                                onPressed: invite,
+                                icon: const Icon(Icons.person_add_alt),
+                                label: const Text('邀请成员'))),
+                      for (final member in (ws['Members'] as List).cast<Json>())
+                        ListTile(
+                            leading: const Icon(Icons.person_outline),
+                            title: Text(member['User'] as String),
+                            subtitle: Text(member['Role'] as String),
+                            trailing: (ws['ID'] == selected &&
+                                    canManage &&
+                                    member['User'] != ws['Owner'])
+                                ? PopupMenuButton<String>(
+                                    onSelected: (value) {
+                                      if (value == 'remove')
+                                        removeMember(member);
+                                      if (value == 'role') changeRole(member);
+                                    },
+                                    itemBuilder: (_) => const [
+                                          PopupMenuItem(
+                                              value: 'role',
+                                              child: Text('更改角色')),
+                                          PopupMenuItem(
+                                              value: 'remove',
+                                              child: Text('移除成员'))
+                                        ])
+                                : null),
+                      if (ws['ID'] == selected && canManage)
+                        for (final project in projects
+                            .where((p) => p['WorkspaceID'] == ws['ID']))
+                          ListTile(
+                              leading: const Icon(Icons.tune),
+                              title: Text(project['Draft']['Title'] as String),
+                              subtitle: Text('项目级权限覆盖工作区默认角色'),
+                              trailing: IconButton(
+                                  tooltip: '管理项目权限',
+                                  onPressed: () => projectPermissions(project),
+                                  icon: const Icon(
+                                      Icons.manage_accounts_outlined))),
+                    ],
+                  )),
+              ]),
+      );
+}
+
 class _PersonalCenterState extends State<PersonalCenter> {
   Json me = {};
   Json git = {};
@@ -74,111 +516,275 @@ class _PersonalCenterState extends State<PersonalCenter> {
   String? oneTimeSecret;
 
   @override
-  void initState() { super.initState(); load(); }
+  void initState() {
+    super.initState();
+    load();
+  }
 
   Future<void> load() async {
-    setState(() { busy = true; error = null; });
+    setState(() {
+      busy = true;
+      error = null;
+    });
     try {
       me = await widget.api.call('GET', 'me') as Json;
       git = await widget.api.call('GET', 'git/credentials') as Json;
       mcp = await widget.api.call('GET', 'mcp/token') as Json;
-      documents = (await widget.api.call('GET', 'documents') as List).cast<Json>();
-      notices = ((await widget.api.call('GET', 'notices') as List?) ?? []).cast<Json>();
+      documents =
+          (await widget.api.call('GET', 'documents') as List).cast<Json>();
+      notices = ((await widget.api.call('GET', 'notices') as List?) ?? [])
+          .cast<Json>();
       scopes.clear();
       for (final project in git['Projects'] as List? ?? []) {
         final item = project as Json;
-        scopes[item['Slug'] as String] = item['Read'] == true || item['Write'] == true;
+        scopes[item['Slug'] as String] =
+            item['Read'] == true || item['Write'] == true;
       }
-      for (final item in documents) { scopes.putIfAbsent(item['Slug'] as String, () => true); }
-    } catch (e) { error = errorText(e); }
+      for (final item in documents) {
+        scopes.putIfAbsent(item['Slug'] as String, () => true);
+      }
+    } catch (e) {
+      error = errorText(e);
+    }
     if (mounted) setState(() => busy = false);
   }
 
   Future<void> saveGit() async {
-    setState(() { busy = true; error = null; oneTimeSecret = null; });
+    setState(() {
+      busy = true;
+      error = null;
+      oneTimeSecret = null;
+    });
     try {
       final selected = <String, Json>{};
-      for (final e in scopes.entries) { if (e.value) selected[e.key] = {'Read': true, 'Write': true}; }
-      final result = await widget.api.call('POST', 'git/credentials', {'Scopes': selected}) as Json;
+      for (final e in scopes.entries) {
+        if (e.value) selected[e.key] = {'Read': true, 'Write': true};
+      }
+      final result = await widget.api
+          .call('POST', 'git/credentials', {'Scopes': selected}) as Json;
       oneTimeSecret = result['Password'] as String;
       await load();
-      if (mounted) await showDialog<void>(context: context, builder: (_) => AlertDialog(
-        title: const Text('Git 专用账户已创建'),
-        content: SelectableText('用户名：${result['Username']}\n密码（仅显示一次）：$oneTimeSecret\n\n克隆地址：${git['Endpoint']}/<项目地址>.git\n\n请立即复制密码并存入密码管理器。邮箱登录密码的 Git 兼容访问已关闭。'),
-        actions: [TextButton(onPressed: () { Clipboard.setData(ClipboardData(text: '$oneTimeSecret')); Navigator.pop(context); }, child: const Text('复制密码')), TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭'))],
-      ));
-    } catch (e) { error = errorText(e); }
+      if (mounted)
+        await showDialog<void>(
+            context: context,
+            builder: (_) => AlertDialog(
+                  title: const Text('Git 专用账户已创建'),
+                  content: SelectableText(
+                      '用户名：${result['Username']}\n密码（仅显示一次）：$oneTimeSecret\n\n克隆地址：${git['Endpoint']}/<项目地址>.git\n\n请立即复制密码并存入密码管理器。邮箱登录密码的 Git 兼容访问已关闭。'),
+                  actions: [
+                    TextButton(
+                        onPressed: () {
+                          Clipboard.setData(
+                              ClipboardData(text: '$oneTimeSecret'));
+                          Navigator.pop(context);
+                        },
+                        child: const Text('复制密码')),
+                    TextButton(
+                        onPressed: () => Navigator.pop(context),
+                        child: const Text('关闭'))
+                  ],
+                ));
+    } catch (e) {
+      error = errorText(e);
+    }
     if (mounted) setState(() => busy = false);
   }
 
   Future<void> rotateMcp() async {
-    setState(() { busy = true; error = null; });
+    setState(() {
+      busy = true;
+      error = null;
+    });
     try {
       final result = await widget.api.call('POST', 'mcp/token') as Json;
       mcp = result;
       oneTimeSecret = result['Secret'] as String;
-      if (mounted) await showDialog<void>(context: context, builder: (_) => AlertDialog(
-        title: const Text('MCP 访问令牌'),
-        content: SelectableText('服务地址：${result['Endpoint']}\n\nBearer Token（仅显示一次）：\n$oneTimeSecret\n\n此令牌可管理并发布你的项目，请妥善保管。'),
-        actions: [TextButton(onPressed: () { Clipboard.setData(ClipboardData(text: oneTimeSecret!)); Navigator.pop(context); }, child: const Text('复制令牌')), TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭'))],
-      ));
+      if (mounted)
+        await showDialog<void>(
+            context: context,
+            builder: (_) => AlertDialog(
+                  title: const Text('MCP 访问令牌'),
+                  content: SelectableText(
+                      '服务地址：${result['Endpoint']}\n\nBearer Token（仅显示一次）：\n$oneTimeSecret\n\n此令牌可管理并发布你的项目，请妥善保管。'),
+                  actions: [
+                    TextButton(
+                        onPressed: () {
+                          Clipboard.setData(
+                              ClipboardData(text: oneTimeSecret!));
+                          Navigator.pop(context);
+                        },
+                        child: const Text('复制令牌')),
+                    TextButton(
+                        onPressed: () => Navigator.pop(context),
+                        child: const Text('关闭'))
+                  ],
+                ));
       await load();
-    } catch (e) { error = errorText(e); }
+    } catch (e) {
+      error = errorText(e);
+    }
     if (mounted) setState(() => busy = false);
   }
 
   Future<void> signSafetyPledge() async {
-    final accepted = await showDialog<bool>(context: context, builder: (_) => AlertDialog(
-      title: const Text('安全使用保证书'),
-      content: const SingleChildScrollView(child: Text('我承诺仅上传合法且拥有使用权的内容，不上传恶意代码、挖矿程序、钓鱼页面、恶意重定向、凭据窃取或攻击脚本；不利用点汇文档服务危害他人或规避平台安全措施。我理解违反承诺可能导致网站下线及发布权限冻结。保证书版本：2026-12-07。')),
-      actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('暂不签署')), FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('我已阅读并签署'))],
-    ));
+    final accepted = await showDialog<bool>(
+        context: context,
+        builder: (_) => AlertDialog(
+              title: const Text('安全使用保证书'),
+              content: const SingleChildScrollView(
+                  child: Text(
+                      '我承诺仅上传合法且拥有使用权的内容，不上传恶意代码、挖矿程序、钓鱼页面、恶意重定向、凭据窃取或攻击脚本；不利用点汇文档服务危害他人或规避平台安全措施。我理解违反承诺可能导致网站下线及发布权限冻结。保证书版本：2026-12-07。')),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(context, false),
+                    child: const Text('暂不签署')),
+                FilledButton(
+                    onPressed: () => Navigator.pop(context, true),
+                    child: const Text('我已阅读并签署'))
+              ],
+            ));
     if (accepted != true) return;
-    try { await widget.api.call('POST', 'me/attest', {'Accepted': true, 'Version': '2026-12-07'}); await load(); }
-    catch (e) { setState(() => error = errorText(e)); }
+    try {
+      await widget.api.call(
+          'POST', 'me/attest', {'Accepted': true, 'Version': '2026-12-07'});
+      await load();
+    } catch (e) {
+      setState(() => error = errorText(e));
+    }
   }
 
   Widget gitTab() => ListView(padding: const EdgeInsets.all(20), children: [
-    const Text('通过标准 Git over HTTPS 克隆、拉取和推送 Markdown 源码。推送会触发扫描和配额检查；发布仍由点汇的隔离构建服务完成。'),
-    const SizedBox(height: 12),
-    if (me['LegacyGitAccess'] == true && git['Configured'] != true)
-      Card(color: const Color(0xfffff4df), child: const Padding(padding: EdgeInsets.all(14), child: Text('安全提醒：当前兼容使用邮箱前缀和账户密码，并拥有完整 Git 权限。创建专用账户后会关闭旧方式。'))),
-    Text('Git 用户名：${git['Username'] ?? '尚未设置'}'),
-    const SizedBox(height: 8),
-    for (final project in documents) CheckboxListTile(
-      value: scopes[project['Slug']] ?? false,
-      onChanged: busy ? null : (value) => setState(() => scopes[project['Slug'] as String] = value ?? false),
-      title: Text(project['Draft']['Title'] as String), subtitle: Text('${git['Endpoint'] ?? ''}/${project['Slug']}.git'),
-      controlAffinity: ListTileControlAffinity.leading,
-    ),
-    FilledButton.icon(onPressed: busy || scopes.values.every((v) => !v) ? null : saveGit, icon: const Icon(Icons.key), label: Text(git['Configured'] == true ? '更新账户与项目权限' : '生成专用 Git 账户')),
-    if (git['Configured'] == true) TextButton(onPressed: () async { await widget.api.call('DELETE','git/credentials'); await load(); }, child: const Text('撤销 Git 凭据（旧式登录不会恢复）')),
-  ]);
+        const Text(
+            '通过标准 Git over HTTPS 克隆、拉取和推送 Markdown 源码。推送会触发扫描和配额检查；发布仍由点汇的隔离构建服务完成。'),
+        const SizedBox(height: 12),
+        if (me['LegacyGitAccess'] == true && git['Configured'] != true)
+          Card(
+              color: const Color(0xfffff4df),
+              child: const Padding(
+                  padding: EdgeInsets.all(14),
+                  child: Text(
+                      '安全提醒：当前兼容使用邮箱前缀和账户密码，并拥有完整 Git 权限。创建专用账户后会关闭旧方式。'))),
+        Text('Git 用户名：${git['Username'] ?? '尚未设置'}'),
+        const SizedBox(height: 8),
+        for (final project in documents)
+          CheckboxListTile(
+            value: scopes[project['Slug']] ?? false,
+            onChanged: busy
+                ? null
+                : (value) => setState(
+                    () => scopes[project['Slug'] as String] = value ?? false),
+            title: Text(project['Draft']['Title'] as String),
+            subtitle: Text('${git['Endpoint'] ?? ''}/${project['Slug']}.git'),
+            controlAffinity: ListTileControlAffinity.leading,
+          ),
+        FilledButton.icon(
+            onPressed: busy || scopes.values.every((v) => !v) ? null : saveGit,
+            icon: const Icon(Icons.key),
+            label:
+                Text(git['Configured'] == true ? '更新账户与项目权限' : '生成专用 Git 账户')),
+        if (git['Configured'] == true)
+          TextButton(
+              onPressed: () async {
+                await widget.api.call('DELETE', 'git/credentials');
+                await load();
+              },
+              child: const Text('撤销 Git 凭据（旧式登录不会恢复）')),
+      ]);
 
   Widget mcpTab() => ListView(padding: const EdgeInsets.all(20), children: [
-    const Text('连接兼容 MCP Streamable HTTP 的 AI 客户端。AI 可创建草稿、读取和修改 Markdown 页面，并将项目送入受限发布队列。'),
-    const SizedBox(height: 16), SelectableText('端点：${mcp['Endpoint'] ?? ''}\n协议：2025-11-25\n令牌：${mcp['Configured'] == true ? '••••••••${mcp['Hint'] ?? ''}' : '未创建'}'),
-    const SizedBox(height: 12), FilledButton.icon(onPressed: busy ? null : rotateMcp, icon: const Icon(Icons.auto_awesome), label: Text(mcp['Configured'] == true ? '轮换 MCP 令牌' : '生成 MCP 令牌')),
-    if (mcp['Configured'] == true) TextButton(onPressed: () async { await widget.api.call('DELETE','mcp/token'); await load(); }, child: const Text('撤销令牌')),
-  ]);
+        const Text(
+            '连接兼容 MCP Streamable HTTP 的 AI 客户端。AI 可创建草稿、读取和修改 Markdown 页面，并将项目送入受限发布队列。'),
+        const SizedBox(height: 16),
+        SelectableText(
+            '端点：${mcp['Endpoint'] ?? ''}\n协议：2025-11-25\n令牌：${mcp['Configured'] == true ? '••••••••${mcp['Hint'] ?? ''}' : '未创建'}'),
+        const SizedBox(height: 12),
+        FilledButton.icon(
+            onPressed: busy ? null : rotateMcp,
+            icon: const Icon(Icons.auto_awesome),
+            label: Text(mcp['Configured'] == true ? '轮换 MCP 令牌' : '生成 MCP 令牌')),
+        if (mcp['Configured'] == true)
+          TextButton(
+              onPressed: () async {
+                await widget.api.call('DELETE', 'mcp/token');
+                await load();
+              },
+              child: const Text('撤销令牌')),
+      ]);
 
   Widget noticesTab() => ListView(padding: const EdgeInsets.all(16), children: [
-    Card(child: ListTile(leading: const Icon(Icons.storage_outlined), title: const Text('账户存储空间'), subtitle: Text('${((me['UsedBytes'] as num? ?? 0) / (1024 * 1024)).toStringAsFixed(1)} MiB / ${((me['QuotaBytes'] as num? ?? 0) / (1024 * 1024)).toStringAsFixed(0)} MiB'))),
-    Card(child: ListTile(leading: const Icon(Icons.shield_outlined), title: Text('近 30 天安全警告：${me['WarningCount30Days'] ?? 0} / 3'), subtitle: const Text('风险源文件会被拦截并下线；累计 3 次将下线全部站点并冻结发布 7 天。'))),
-    if (me['AttestationRequired'] == true) Card(color: const Color(0xfffff4df), child: ListTile(title: const Text('需要签署安全保证书'), subtitle: const Text('签署后若仍在 7 日冻结期内，请等待冻结结束再发布。'), trailing: TextButton(onPressed: signSafetyPledge, child: const Text('阅读并签署')))),
-    if ((me['SuspendedUntil'] as String? ?? '').isNotEmpty) ListTile(title: const Text('发布权限冻结'), subtitle: Text('截至 ${me['SuspendedUntil']}')),
-    for (final notice in notices.reversed) Card(child: ListTile(leading: Icon(notice['Read'] == true ? Icons.mark_email_read_outlined : Icons.mark_email_unread_outlined), title: Text(notice['Kind'] as String), subtitle: Text('${notice['Message']}\n${notice['CreatedAt']}'), onTap: () async { await widget.api.call('POST','notices/${notice['ID']}/read'); await load(); })),
-  ]);
+        Card(
+            child: ListTile(
+                leading: const Icon(Icons.storage_outlined),
+                title: const Text('账户存储空间'),
+                subtitle: Text(
+                    '${((me['UsedBytes'] as num? ?? 0) / (1024 * 1024)).toStringAsFixed(1)} MiB / ${((me['QuotaBytes'] as num? ?? 0) / (1024 * 1024)).toStringAsFixed(0)} MiB'))),
+        Card(
+            child: ListTile(
+                leading: const Icon(Icons.shield_outlined),
+                title: Text('近 30 天安全警告：${me['WarningCount30Days'] ?? 0} / 3'),
+                subtitle: const Text('风险源文件会被拦截并下线；累计 3 次将下线全部站点并冻结发布 7 天。'))),
+        if (me['AttestationRequired'] == true)
+          Card(
+              color: const Color(0xfffff4df),
+              child: ListTile(
+                  title: const Text('需要签署安全保证书'),
+                  subtitle: const Text('签署后若仍在 7 日冻结期内，请等待冻结结束再发布。'),
+                  trailing: TextButton(
+                      onPressed: signSafetyPledge,
+                      child: const Text('阅读并签署')))),
+        if ((me['SuspendedUntil'] as String? ?? '').isNotEmpty)
+          ListTile(
+              title: const Text('发布权限冻结'),
+              subtitle: Text('截至 ${me['SuspendedUntil']}')),
+        for (final notice in notices.reversed)
+          Card(
+              child: ListTile(
+                  leading: Icon(notice['Read'] == true
+                      ? Icons.mark_email_read_outlined
+                      : Icons.mark_email_unread_outlined),
+                  title: Text(notice['Kind'] as String),
+                  subtitle:
+                      Text('${notice['Message']}\n${notice['CreatedAt']}'),
+                  onTap: () async {
+                    await widget.api
+                        .call('POST', 'notices/${notice['ID']}/read');
+                    await load();
+                  })),
+      ]);
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('个人中心'), actions: [IconButton(onPressed: busy ? null : load, icon: const Icon(Icons.refresh))]),
-    body: busy ? const Center(child: CircularProgressIndicator()) : Column(children: [
-      if (error != null) ListTile(title: Text(error!), trailing: IconButton(onPressed: load, icon: const Icon(Icons.refresh))),
-      ListTile(leading: const Icon(Icons.person_outline), title: Text(widget.username), subtitle: const Text('账户与安全设置')),
-      Expanded(child: DefaultTabController(length: 3, child: Column(children: [const TabBar(tabs: [Tab(text: '通知与配额'), Tab(text: 'Git 源码'), Tab(text: 'MCP / AI')]), Expanded(child: TabBarView(children: [noticesTab(), gitTab(), mcpTab()]))]))),
-    ]),
-  );
+        appBar: AppBar(title: const Text('个人中心'), actions: [
+          IconButton(
+              onPressed: busy ? null : load, icon: const Icon(Icons.refresh))
+        ]),
+        body: busy
+            ? const Center(child: CircularProgressIndicator())
+            : Column(children: [
+                if (error != null)
+                  ListTile(
+                      title: Text(error!),
+                      trailing: IconButton(
+                          onPressed: load, icon: const Icon(Icons.refresh))),
+                ListTile(
+                    leading: const Icon(Icons.person_outline),
+                    title: Text(widget.username),
+                    subtitle: const Text('账户与安全设置')),
+                Expanded(
+                    child: DefaultTabController(
+                        length: 3,
+                        child: Column(children: [
+                          const TabBar(tabs: [
+                            Tab(text: '通知与配额'),
+                            Tab(text: 'Git 源码'),
+                            Tab(text: 'MCP / AI')
+                          ]),
+                          Expanded(
+                              child: TabBarView(
+                                  children: [noticesTab(), gitTab(), mcpTab()]))
+                        ]))),
+              ]),
+      );
 }
 
 Widget siteStatus(String status) => td.TTag(
@@ -245,6 +851,25 @@ class WorkspaceView extends StatelessWidget {
             title: const Text('点汇工作台',
                 style: TextStyle(fontWeight: FontWeight.w700)),
             actions: [
+              PopupMenuButton<String>(
+                tooltip: '切换工作区',
+                icon: const Icon(Icons.business_outlined),
+                onSelected: state.setWorkspace,
+                itemBuilder: (_) => [
+                  for (final ws in state.workspaces)
+                    PopupMenuItem(
+                        value: ws['ID'] as String,
+                        child: Text(ws['Name'] as String))
+                ],
+              ),
+              IconButton(
+                  tooltip: '团队与访问控制',
+                  onPressed: state.openWorkspaces,
+                  icon: const Icon(Icons.groups_outlined)),
+              IconButton(
+                  tooltip: '使用指南',
+                  onPressed: state.openGuide,
+                  icon: const Icon(Icons.help_outline)),
               IconButton(
                 tooltip: '个人中心',
                 onPressed: state.openPersonalCenter,
@@ -297,11 +922,12 @@ class WorkspaceView extends StatelessWidget {
     );
   }
 
-  static const labels = ['全部站点', '文档站', '个人博客'];
+  static const labels = ['全部内容', '文档站', '个人博客', '知识库'];
   static const icons = [
     Icons.space_dashboard_outlined,
     Icons.description_outlined,
-    Icons.auto_stories_outlined
+    Icons.auto_stories_outlined,
+    Icons.library_books_outlined,
   ];
 
   Widget navigation(int i) => td.TButton(
@@ -435,20 +1061,39 @@ class WorkspaceView extends StatelessWidget {
 
   Widget projects(BuildContext context, bool wide) {
     final list = state.documents.where((doc) => switch (state.selection) {
-          1 => doc['Slug'] != '_blog',
-          2 => doc['Slug'] == '_blog',
+          1 => doc['Kind'] != 'blog' &&
+              doc['Kind'] != 'knowledge' &&
+              doc['Slug'] != '_blog',
+          2 => doc['Kind'] == 'blog' || doc['Slug'] == '_blog',
+          3 => doc['Kind'] == 'knowledge',
           _ => true,
         });
-    final hasBlog = state.documents.any((doc) => doc['Slug'] == '_blog');
+    final hasBlog = state.documents
+        .any((doc) => doc['Kind'] == 'blog' || doc['Slug'] == '_blog');
     return ListView(
       padding: EdgeInsets.all(wide ? 34 : 18),
       children: [
         if (!wide)
           Padding(
             padding: const EdgeInsets.only(bottom: 18),
-            child: Wrap(spacing: 6, runSpacing: 6, children: [
-              for (var i = 0; i < labels.length; i++) navigation(i)
-            ]),
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  DropdownButtonFormField<String>(
+                      initialValue: state.activeWorkspaceId,
+                      decoration: const InputDecoration(labelText: '工作区'),
+                      items: [
+                        for (final ws in state.workspaces)
+                          DropdownMenuItem(
+                              value: ws['ID'] as String,
+                              child: Text(ws['Name'] as String))
+                      ],
+                      onChanged: state.setWorkspace),
+                  const SizedBox(height: 8),
+                  Wrap(spacing: 6, runSpacing: 6, children: [
+                    for (var i = 0; i < labels.length; i++) navigation(i)
+                  ]),
+                ]),
           ),
         Text(labels[state.selection],
             style: Theme.of(context)
@@ -462,14 +1107,20 @@ class WorkspaceView extends StatelessWidget {
           spacing: 10,
           runSpacing: 10,
           children: [
-            if (state.selection != 2)
+            if (state.selection == 0 || state.selection == 1)
               td.TButton(
                 icon: const Icon(Icons.add),
                 colorPreset: td.TButtonColorPreset.primary,
                 onPressed: state.busy ? null : state.create,
                 child: const Text('创建文档站'),
               ),
-            if (state.selection != 1 && !hasBlog)
+            if (state.selection == 3)
+              td.TButton(
+                  icon: const Icon(Icons.library_add_outlined),
+                  colorPreset: td.TButtonColorPreset.primary,
+                  onPressed: state.busy ? null : state.createKnowledgeBase,
+                  child: const Text('创建知识库')),
+            if ((state.selection == 0 || state.selection == 2) && !hasBlog)
               td.TButton(
                 icon: const Icon(Icons.auto_stories_outlined),
                 variant: state.selection == 2
@@ -494,7 +1145,11 @@ class WorkspaceView extends StatelessWidget {
                 const Icon(Icons.dashboard_customize_outlined,
                     size: 34, color: Color(0xff53678e)),
                 const SizedBox(height: 10),
-                Text(state.selection == 2 ? '还没有个人博客' : '还没有站点'),
+                Text(switch (state.selection) {
+                  2 => '还没有个人博客',
+                  3 => '还没有知识库',
+                  _ => '还没有站点'
+                }),
               ]),
             ),
           ),
@@ -510,9 +1165,11 @@ class WorkspaceView extends StatelessWidget {
                   : Icons.description_outlined),
               title: Text(doc['Draft']['Title'] as String,
                   maxLines: 1, overflow: TextOverflow.ellipsis),
-              subtitle: Text(doc['Slug'] == '_blog'
+              subtitle: Text((doc['Kind'] == 'blog' || doc['Slug'] == '_blog')
                   ? '个人博客 · ${blogThemes[doc['Draft']['Theme']]?.$1 ?? ''}'
-                  : '文档站 · /${doc['Slug']}/'),
+                  : doc['Kind'] == 'knowledge'
+                      ? '知识库 · /${doc['Slug']}/'
+                      : '文档站 · /${doc['Slug']}/'),
               trailing: siteStatus(doc['Status'] as String),
               onTap: state.busy ? null : () => state.open(doc),
             ),
@@ -527,3 +1184,4 @@ Widget errorMessage(BuildContext context, String message) => Padding(
       child: Text(message,
           style: TextStyle(color: Theme.of(context).colorScheme.error)),
     );
+
