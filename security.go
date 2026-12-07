@@ -66,6 +66,9 @@ type ModerationState struct {
 }
 
 func normalizeState(s *State) {
+	if s.Databases == nil {
+		s.Databases = map[string]map[string]UserDatabase{}
+	}
 	if s.Accounts == nil {
 		s.Accounts = map[string]Account{}
 	}
