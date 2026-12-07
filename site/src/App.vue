@@ -147,8 +147,8 @@ const blogThemes = ['Mizuki', 'Fuwari', 'AstroPaper', 'AnZhiYU', 'PaperMod']
         <h2>浏览器、桌面与移动端</h2>
         <p class="lead">网页版会根据屏幕自动调整编辑布局；也可下载 Windows 客户端或 Android 安装包。</p>
         <div class="cards download-cards">
-          <n-card class="info-card" :bordered="false"><p class="card-label">Windows x64</p><h3>便携版</h3><p>下载 ZIP，解压后运行 dianhui.exe。</p><n-button tag="a" type="primary" href="https://github.com/lastmilk/dianhui/releases/latest/download/dianhui-windows-x64.zip">下载 Windows</n-button></n-card>
-          <n-card class="info-card" :bordered="false"><p class="card-label">Android</p><h3>APK 安装包</h3><p>下载 APK 并按设备提示安装。</p><n-button tag="a" type="primary" href="https://github.com/lastmilk/dianhui/releases/latest/download/dianhui-android.apk">下载 Android</n-button></n-card>
+          <n-card class="info-card" :bordered="false"><p class="card-label">Windows x64</p><h3>便携版</h3><p>首个客户端版本构建后，可在版本发布页下载 ZIP 并运行 dianhui.exe。</p><n-button tag="a" type="primary" href="https://github.com/lastmilk/dianhui/releases">查看 Windows 版本</n-button></n-card>
+          <n-card class="info-card" :bordered="false"><p class="card-label">Android</p><h3>APK 安装包</h3><p>首个签名 APK 发布后，可在版本发布页下载并安装。</p><n-button tag="a" type="primary" href="https://github.com/lastmilk/dianhui/releases">查看 Android 版本</n-button></n-card>
           <n-card class="info-card planned" :bordered="false"><p class="card-label">未来计划适配</p><h3>macOS 与 iOS</h3><p>这两个平台暂未提供安装包。</p><n-button disabled>敬请期待</n-button></n-card>
         </div>
       </section>
