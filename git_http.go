@@ -21,10 +21,18 @@ func (a *App) gitHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	user := parts[0]
-	name := parts[1]
+	user := parts[0] // Git credential owner / authenticated actor.
+	owner, name := user, parts[1]
+	shared := !strings.HasSuffix(parts[1], ".git")
+	if shared {
+		if len(parts) < 3 {
+			http.NotFound(w, r)
+			return
+		}
+		owner, name = parts[1], parts[2]
+	}
 	slug, ok := strings.CutSuffix(name, ".git")
-	if !ok || !validSlug(user) || (slug != blogSlug && !validSlug(slug)) {
+	if !ok || !validSlug(user) || !validSlug(owner) || (slug != blogSlug && !validSlug(slug)) {
 		http.NotFound(w, r)
 		return
 	}
@@ -33,6 +41,7 @@ func (a *App) gitHTTP(w http.ResponseWriter, r *http.Request) {
 	var emailKey string
 	allowed := false
 	legacyLocked := false
+	projectRead, projectWrite := false, false
 	err := a.view(r.Context(), func(s *State) error {
 		credential = s.GitCredentials[user]
 		legacyLocked = s.Moderation[user].GitLockedDown
@@ -43,6 +52,8 @@ func (a *App) gitHTTP(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+		projectRead = projectPermission(s, user, owner, slug, "read")
+		projectWrite = projectPermission(s, user, owner, slug, "write")
 		return nil
 	})
 	if err != nil {
@@ -66,10 +77,19 @@ func (a *App) gitHTTP(w http.ResponseWriter, r *http.Request) {
 	writeService := r.URL.Query().Get("service") == "git-receive-pack" || strings.HasSuffix(r.URL.Path, "/git-receive-pack")
 	readService := r.URL.Query().Get("service") == "git-upload-pack" || strings.HasSuffix(r.URL.Path, "/git-upload-pack")
 	if credential.Hash != "" {
-		p := credential.Scopes[slug]
-		allowed = (r.Method == "GET" || r.Method == "HEAD") && (writeService && p.Write || !writeService && p.Read) || r.Method == "POST" && (writeService && p.Write || readService && p.Read)
+		p := credential.Scopes[projectKey(owner, slug)]
+		if owner == user && !p.Read && !p.Write {
+			p = credential.Scopes[slug]
+		}
+		if writeService || r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/git-receive-pack") {
+			allowed = p.Write && projectWrite
+		} else if readService || r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/git-upload-pack") {
+			allowed = p.Read && projectRead
+		} else {
+			allowed = p.Read && projectRead
+		}
 	} else {
-		allowed = r.Method == "GET" || r.Method == "HEAD" || r.Method == "POST"
+		allowed = owner == user && !legacyLocked && (r.Method == "GET" || r.Method == "HEAD" || r.Method == "POST")
 	}
 	if !allowed {
 		http.Error(w, "Git permission denied", 403)
@@ -93,13 +113,13 @@ func (a *App) gitHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	repo := filepath.Join(a.Root, "git", user, slug+".git")
+	repo := filepath.Join(a.Root, "git", owner, slug+".git")
 	if err := os.MkdirAll(filepath.Dir(repo), 0700); err != nil {
 		http.Error(w, "Storage unavailable", 503)
 		return
 	}
 	if _, err := os.Stat(filepath.Join(repo, "HEAD")); os.IsNotExist(err) {
-		if err := a.seedGitRepo(r.Context(), user, slug, repo); err != nil {
+		if err := a.seedGitRepo(r.Context(), owner, slug, repo); err != nil {
 			http.Error(w, "Unable to initialize source repository", 500)
 			return
 		}
@@ -111,6 +131,9 @@ func (a *App) gitHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pathInfo := strings.TrimPrefix(r.URL.Path, "/git")
+	if shared {
+		pathInfo = strings.TrimPrefix(pathInfo, "/"+user)
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", "http-backend")
@@ -152,14 +175,15 @@ func (a *App) gitHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(status)
 	if r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/git-receive-pack") {
-		if !a.importGitHead(user, slug, repo) {
+		if !a.importGitHead(user, owner, slug, repo) {
 			resetGitRef(repo, oldRef)
 			http.Error(w, "Push rejected by Dianhui safety checks; see your in-site notices", 422)
 			return
 		}
 		var docs map[string]Document
-		_ = a.view(r.Context(), func(s *State) error { docs = s.Documents[user]; return nil })
-		if used, e := accountUsage(a, r.Context(), user, docs); e != nil || used > accountQuotaBytes() {
+		var histories map[string][]HistoryRevision
+		_ = a.view(r.Context(), func(s *State) error { docs = s.Documents[owner]; histories = s.Histories; return nil })
+		if used, e := accountUsage(a, r.Context(), owner, docs, histories); e != nil || used > accountQuotaBytes() {
 			resetGitRef(repo, oldRef)
 			_ = gitRun(a.Root, "--git-dir", repo, "gc", "--prune=now")
 			http.Error(w, "Account storage quota exceeded", 413)
@@ -185,6 +209,13 @@ type gitManifest struct {
 	Color       string
 	Banner      string
 	Theme       string
+	Pages       map[string]gitPageMeta
+}
+
+type gitPageMeta struct {
+	Title, Category, Summary, Date string
+	Tags                           []string
+	Nav                            bool
 }
 
 func (a *App) seedGitRepo(ctx context.Context, user, slug, repo string) error {
@@ -204,7 +235,11 @@ func (a *App) seedGitRepo(ctx context.Context, user, slug, repo string) error {
 		return err
 	}
 	defer os.RemoveAll(work)
-	manifest, _ := json.MarshalIndent(gitManifest{doc.Draft.Title, doc.Draft.Description, doc.Draft.Color, doc.Draft.Banner, doc.Draft.Theme}, "", "  ")
+	meta := make(map[string]gitPageMeta, len(doc.Draft.Pages))
+	for _, p := range doc.Draft.Pages {
+		meta[p.Slug] = gitPageMeta{Title: p.Title, Category: p.Category, Summary: p.Summary, Date: p.Date, Tags: p.Tags, Nav: p.Nav}
+	}
+	manifest, _ := json.MarshalIndent(gitManifest{Title: doc.Draft.Title, Description: doc.Draft.Description, Color: doc.Draft.Color, Banner: doc.Draft.Banner, Theme: doc.Draft.Theme, Pages: meta}, "", "  ")
 	if err = os.WriteFile(filepath.Join(work, "dianhui.json"), manifest, 0600); err != nil {
 		return err
 	}
@@ -281,6 +316,8 @@ func blocksMarkdown(blocks []Block) string {
 			fmt.Fprintf(&b, "```\n%s\n```\n\n", v.Text)
 		case "tip":
 			fmt.Fprintf(&b, "> %s\n\n", v.Text)
+		case "asset":
+			fmt.Fprintf(&b, "![%s](/media/%s.png)\n\n", v.Text, v.URL)
 		default:
 			fmt.Fprintf(&b, "%s\n\n", v.Text)
 		}
@@ -288,7 +325,7 @@ func blocksMarkdown(blocks []Block) string {
 	return b.String()
 }
 
-func (a *App) importGitHead(user, slug, repo string) bool {
+func (a *App) importGitHead(actor, owner, slug, repo string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	read := func(args ...string) ([]byte, error) {
@@ -301,14 +338,14 @@ func (a *App) importGitHead(user, slug, repo string) bool {
 		return false
 	}
 	if len(paths) > 4000*256 {
-		a.warnGit(user, slug, "文件数量超过 4,000 个")
+		a.warnGit(actor, owner, slug, "文件数量超过 4,000 个")
 		return false
 	}
 	files := map[string][]byte{}
 	var total int64
 	entries := bytes.Split(paths, []byte{0})
 	if len(entries) > 4001 {
-		a.warnGit(user, slug, "文件数量超过 4,000 个")
+		a.warnGit(actor, owner, slug, "文件数量超过 4,000 个")
 		return false
 	}
 	for _, raw := range entries {
@@ -321,16 +358,16 @@ func (a *App) importGitHead(user, slug, repo string) bool {
 		}
 		fields := strings.Fields(meta)
 		if len(fields) < 3 || fields[0] != "100644" && fields[0] != "100755" {
-			a.warnGit(user, slug, "不允许符号链接或 Git 子模块")
+			a.warnGit(actor, owner, slug, "不允许符号链接或 Git 子模块")
 			return false
 		}
 		p := path
 		if strings.HasPrefix(p, "/") || strings.Contains(p, "..") || strings.HasPrefix(p, ".") || strings.ContainsAny(p, "\\\t\r\n") {
-			a.warnGit(user, slug, "非法文件路径")
+			a.warnGit(actor, owner, slug, "非法文件路径")
 			return false
 		}
 		if p != "dianhui.json" && p != "README.md" && (!strings.HasPrefix(p, "pages/") || !strings.HasSuffix(strings.ToLower(p), ".md")) {
-			a.warnGit(user, slug, "源码仓库仅接受 dianhui.json 和 pages/*.md 文档文件")
+			a.warnGit(actor, owner, slug, "源码仓库仅接受 dianhui.json 和 pages/*.md 文档文件")
 			return false
 		}
 		v, e := read("show", "refs/heads/main:"+p)
@@ -339,13 +376,13 @@ func (a *App) importGitHead(user, slug, repo string) bool {
 		}
 		total += int64(len(v))
 		if total > 50<<20 {
-			a.warnGit(user, slug, "源码超过 50 MiB")
+			a.warnGit(actor, owner, slug, "源码超过 50 MiB")
 			return false
 		}
 		s := strings.ToLower(string(v))
 		for _, needle := range []string{"<script", "javascript:", "eval(atob(", "child_process.exec", "curl | sh", "xmrig", "reverse shell", "/dev/tcp/", "process.env."} {
 			if strings.Contains(s, needle) {
-				a.warnGit(user, slug, "检测到脚本注入或恶意代码特征")
+				a.warnGit(actor, owner, slug, "检测到脚本注入或恶意代码特征")
 				return false
 			}
 		}
@@ -353,14 +390,18 @@ func (a *App) importGitHead(user, slug, repo string) bool {
 	}
 	var manifest gitManifest
 	if json.Unmarshal(files["dianhui.json"], &manifest) != nil {
-		a.warnGit(user, slug, "点汇源文件配置无效")
+		a.warnGit(actor, owner, slug, "点汇源文件配置无效")
 		return false
 	}
 	err = a.update(context.Background(), func(s *State) error {
-		d, ok := s.Documents[user][slug]
+		d, ok := s.Documents[owner][slug]
 		if !ok {
 			return bad(404, "project missing")
 		}
+		if !projectPermission(s, actor, owner, slug, "write") {
+			return bad(403, "permission denied")
+		}
+		previous := d.Draft
 		d.Draft.Title = manifest.Title
 		d.Draft.Description = manifest.Description
 		d.Draft.Color = manifest.Color
@@ -377,7 +418,12 @@ func (a *App) importGitHead(user, slug, repo string) bool {
 			if name != "index" && !validSlug(name) {
 				return bad(400, "invalid page slug")
 			}
-			pages = append(pages, Page{Slug: name, Title: name, Blocks: markdownBlocks(string(content))})
+			meta := manifest.Pages[name]
+			title := meta.Title
+			if title == "" {
+				title = name
+			}
+			pages = append(pages, Page{Slug: name, Title: title, Summary: meta.Summary, Date: meta.Date, Category: meta.Category, Tags: meta.Tags, Nav: meta.Nav, Blocks: markdownBlocks(string(content))})
 		}
 		if len(pages) == 0 {
 			return bad(400, "no Markdown pages found")
@@ -386,12 +432,35 @@ func (a *App) importGitHead(user, slug, repo string) bool {
 		if validateDraft(d.Draft) != nil || checkDraftQuota(d.Draft) != nil {
 			return bad(413, "project source is invalid or too large")
 		}
+		recordHistory(s, owner, slug, actor, "git", "Git push", d.Version, previous)
+		if err := checkAccountDraftQuota(a, context.Background(), owner, s.Documents[owner], previous, d.Draft, s.Histories); err != nil {
+			return err
+		}
 		d.Version++
-		s.Documents[user][slug] = d
+		s.Documents[owner][slug] = d
 		return nil
 	})
 	return err == nil
 }
-func (a *App) warnGit(user, slug, reason string) {
-	_ = a.update(context.Background(), func(s *State) error { recordSecurityWarning(s, user, slug, reason); return nil })
+func (a *App) warnGit(actor, owner, slug, reason string) {
+	_ = a.update(context.Background(), func(s *State) error {
+		recordSecurityWarning(s, actor, "", reason)
+		if actor != owner {
+			s.cancel(owner, slug)
+			doc, ok := s.Documents[owner][slug]
+			if ok {
+				if doc.Live != "" {
+					doc.Previous, doc.PreviousTitle = doc.Live, doc.LiveTitle
+				}
+				doc.Live, doc.LiveTitle, doc.Status = "", "", "suspended"
+				s.Documents[owner][slug] = doc
+				m := s.Moderation[owner]
+				m.AttestationRequired = true
+				s.Moderation[owner] = m
+				addNotice(s, owner, "security_warning", "协作者的 Git 推送触发安全拦截，关联站点已临时下线。请检查源文件并签署安全保证书后再发布。")
+			}
+		}
+		return nil
+	})
 }
+
