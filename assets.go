@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"time"
 
 	_ "golang.org/x/image/webp"
 )
@@ -22,16 +23,28 @@ import (
 var assetID = regexp.MustCompile("^[a-f0-9]{64}$")
 var uploadSlot = make(chan struct{}, 1)
 
-func docAssets(a *App, w http.ResponseWriter, r *http.Request, key, slug string) error {
+func docAssets(a *App, w http.ResponseWriter, r *http.Request, key, owner, slug string) error {
 	if r.Method != "POST" {
 		return bad(405, "请求方法不支持")
 	}
-	var authenticated bool
-	if err := a.DB.QueryRowContext(r.Context(), "SELECT COALESCE((data->'Sessions'->$1::text->>'Expires')::timestamptz > now(), false) FROM dianhui_state WHERE id=1", key).Scan(&authenticated); err != nil {
+	var actor string
+	if err := a.view(r.Context(), func(s *State) error {
+		session := s.Sessions[key]
+		if session.User == "" || time.Now().After(session.Expires) {
+			return bad(401, "请登录")
+		}
+		actor = session.User
+		if owner == "" {
+			owner = actor
+		}
+		var ok bool
+		_, ok = s.Documents[owner][slug]
+		if !ok || !projectPermission(s, actor, owner, slug, "write") {
+			return bad(403, "没有编辑项目的权限")
+		}
+		return nil
+	}); err != nil {
 		return err
-	}
-	if !authenticated {
-		return bad(401, "请登录")
 	}
 	select {
 	case uploadSlot <- struct{}{}:
@@ -72,12 +85,12 @@ func docAssets(a *App, w http.ResponseWriter, r *http.Request, key, slug string)
 		return err
 	}
 	defer tx.Rollback()
-	var docID, owner string
+	var docID string
 	err = tx.QueryRowContext(r.Context(), `
-  SELECT COALESCE(data->'Documents'->(data->'Sessions'->$1::text->>'User')->$2::text->>'ID',''), (data->'Sessions'->$1::text->>'User')
+  SELECT COALESCE(data->'Documents'->$2::text->$3::text->>'ID','')
   FROM dianhui_state
-  WHERE (data->'Sessions'->$1::text->>'Expires')::timestamptz > now()
-	FOR UPDATE`, key, slug).Scan(&docID, &owner)
+	WHERE (data->'Sessions'->$1::text->>'Expires')::timestamptz > now()
+	FOR UPDATE`, key, owner, slug).Scan(&docID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return bad(401, "请登录")
 	}
@@ -88,10 +101,11 @@ func docAssets(a *App, w http.ResponseWriter, r *http.Request, key, slug string)
 		return bad(404, "文档不存在")
 	}
 	var docs map[string]Document
-	if err = a.view(r.Context(), func(s *State) error { docs = s.Documents[owner]; return nil }); err != nil {
+	var histories map[string][]HistoryRevision
+	if err = a.view(r.Context(), func(s *State) error { docs = s.Documents[owner]; histories = s.Histories; return nil }); err != nil {
 		return err
 	}
-	accountBytes, err := accountUsage(a, r.Context(), owner, docs)
+	accountBytes, err := accountUsage(a, r.Context(), owner, docs, histories)
 	if err != nil {
 		return err
 	}
@@ -116,12 +130,32 @@ func docAssets(a *App, w http.ResponseWriter, r *http.Request, key, slug string)
 	return nil
 }
 
-func readAsset(a *App, w http.ResponseWriter, r *http.Request, key, slug, id string) error {
+func readAsset(a *App, w http.ResponseWriter, r *http.Request, key, owner, slug, id string) error {
 	if !assetID.MatchString(id) {
 		return bad(404, "图片不存在")
 	}
+	var actor, docID string
+	err := a.view(r.Context(), func(s *State) error {
+		session := s.Sessions[key]
+		if session.User == "" || time.Now().After(session.Expires) {
+			return bad(401, "请登录")
+		}
+		actor = session.User
+		if owner == "" {
+			owner = actor
+		}
+		doc, ok := s.Documents[owner][slug]
+		if !ok || !projectPermission(s, actor, owner, slug, "read") {
+			return bad(404, "图片不存在")
+		}
+		docID = doc.ID
+		return nil
+	})
+	if err != nil {
+		return err
+	}
 	var payload []byte
-	err := a.DB.QueryRowContext(r.Context(), "SELECT asset.payload FROM dianhui_state s JOIN dianhui_assets asset ON asset.document=(s.data->'Documents'->(s.data->'Sessions'->$1::text->>'User')->$2::text->>'ID') WHERE asset.id=$3 AND (s.data->'Sessions'->$1::text->>'Expires')::timestamptz > now()", key, slug, id).Scan(&payload)
+	err = a.DB.QueryRowContext(r.Context(), "SELECT payload FROM dianhui_assets WHERE document=$1 AND id=$2", docID, id).Scan(&payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return bad(404, "图片不存在")
 	}
@@ -156,3 +190,4 @@ func (a *App) stageAssets(j Job, site string) error {
 	}
 	return nil
 }
+
