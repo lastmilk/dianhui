@@ -97,21 +97,44 @@ String blocksToMarkdown(List<Json> source) {
   for (final block in source) {
     final text = block['Text'] as String? ?? '';
     switch (block['Kind']) {
-      case 'heading': out.add('## $text'); break;
-      case 'list': out.add('- $text'); break;
-      case 'tip': out.add('> $text'); break;
-      case 'code': out.add('```\n$text\n```'); break;
+      case 'heading':
+        out.add('## $text');
+        break;
+      case 'list':
+        for (final line in text.split('\n')) {
+          out.add(line);
+        }
+        break;
+      case 'rule':
+        out.add('---');
+        break;
+      case 'tip':
+        out.add('> $text');
+        break;
+      case 'code':
+        out.add('```\n$text\n```');
+        break;
       case 'table':
         final rows = text.split('\n').map((line) => line.split('\t')).toList();
         if (rows.isNotEmpty) {
           out.add('| ${rows.first.join(' | ')} |');
           out.add('| ${List.filled(rows.first.length, '---').join(' | ')} |');
-          for (final row in rows.skip(1)) { out.add('| ${row.join(' | ')} |'); }
+          for (final row in rows.skip(1)) {
+            out.add('| ${row.join(' | ')} |');
+          }
         }
         break;
-      case 'link': out.add('[$text](${block['URL']})'); break;
-      case 'image': out.add('![$text](${block['URL']})'); break;
-      default: out.add(text);
+      case 'link':
+        out.add('[$text](${block['URL']})');
+        break;
+      case 'image':
+        out.add('![$text](${block['URL']})');
+        break;
+      case 'asset':
+        out.add('![$text](dianhui-asset:${block['URL']})');
+        break;
+      default:
+        out.add(text);
     }
     out.add('');
   }
@@ -122,35 +145,103 @@ List<Json> markdownToBlocks(String source) {
   final lines = source.replaceAll('\r\n', '\n').split('\n');
   final result = <Json>[];
   var code = false;
+  var table = <String>[];
   final codeLines = <String>[];
   final paragraph = <String>[];
   void flush() {
     if (paragraph.isNotEmpty) {
-      result.add({'Kind': 'paragraph', 'Text': paragraph.join('\n'), 'URL': ''});
+      result
+          .add({'Kind': 'paragraph', 'Text': paragraph.join('\n'), 'URL': ''});
       paragraph.clear();
     }
   }
+
   for (final line in lines) {
     if (line.startsWith('```')) {
       flush();
-      if (code) { result.add({'Kind': 'code', 'Text': codeLines.join('\n'), 'URL': ''}); codeLines.clear(); }
+      if (code) {
+        result.add({'Kind': 'code', 'Text': codeLines.join('\n'), 'URL': ''});
+        codeLines.clear();
+      }
       code = !code;
     } else if (code) {
       codeLines.add(line);
+    } else if (line.trim().startsWith('|') && line.trim().endsWith('|')) {
+      flush();
+      table.add(line);
     } else if (line.trim().isEmpty) {
       flush();
+      if (table.isNotEmpty) {
+        result.add({
+          'Kind': 'table',
+          'Text': table
+              .where((row) => !RegExp(r'^\|[\s:|-]+\|$').hasMatch(row.trim()))
+              .map((row) => row
+                  .trim()
+                  .replaceFirst(RegExp(r'^\|'), '')
+                  .replaceFirst(RegExp(r'\|$'), '')
+                  .split('|')
+                  .map((cell) => cell.trim())
+                  .join('\t'))
+              .join('\n'),
+          'URL': ''
+        });
+        table.clear();
+      }
     } else if (RegExp(r'^#{1,3} ').hasMatch(line)) {
-      flush(); result.add({'Kind': 'heading', 'Text': line.replaceFirst(RegExp(r'^#{1,3} '), ''), 'URL': ''});
-    } else if (line.startsWith('- ') || line.startsWith('* ')) {
-      flush(); result.add({'Kind': 'list', 'Text': line.substring(2), 'URL': ''});
+      flush();
+      result.add({
+        'Kind': 'heading',
+        'Text': line.replaceFirst(RegExp(r'^#{1,3} '), ''),
+        'URL': ''
+      });
+    } else if (RegExp(r'^!\[(.*?)\]\(dianhui-asset:([a-fA-F0-9-]+)\)$')
+        .hasMatch(line)) {
+      flush();
+      final m = RegExp(r'^!\[(.*?)\]\(dianhui-asset:([a-fA-F0-9-]+)\)$')
+          .firstMatch(line)!;
+      result.add({'Kind': 'asset', 'Text': m.group(1)!, 'URL': m.group(2)!});
+    } else if (RegExp(r'^!\[(.*?)\]\((https://[^\s)]+)\)$').hasMatch(line)) {
+      flush();
+      final m = RegExp(r'^!\[(.*?)\]\((https://[^\s)]+)\)$').firstMatch(line)!;
+      result.add({'Kind': 'image', 'Text': m.group(1)!, 'URL': m.group(2)!});
+    } else if (RegExp(r'^\[(.*?)\]\((https://[^\s)]+)\)$').hasMatch(line)) {
+      flush();
+      final m = RegExp(r'^\[(.*?)\]\((https://[^\s)]+)\)$').firstMatch(line)!;
+      result.add({'Kind': 'link', 'Text': m.group(1)!, 'URL': m.group(2)!});
+    } else if (RegExp(r'^(?:[-*+] |\d+\. )').hasMatch(line)) {
+      flush();
+      result.add({'Kind': 'list', 'Text': line, 'URL': ''});
+    } else if (RegExp(r'^---+$').hasMatch(line.trim()) ||
+        RegExp(r'^\*\*\*+$').hasMatch(line.trim())) {
+      flush();
+      result.add({'Kind': 'rule', 'Text': '', 'URL': ''});
     } else if (line.startsWith('> ')) {
-      flush(); result.add({'Kind': 'tip', 'Text': line.substring(2), 'URL': ''});
+      flush();
+      result.add({'Kind': 'tip', 'Text': line.substring(2), 'URL': ''});
     } else {
       paragraph.add(line);
     }
   }
   flush();
-  if (code) result.add({'Kind': 'code', 'Text': codeLines.join('\n'), 'URL': ''});
+  if (table.isNotEmpty) {
+    result.add({
+      'Kind': 'table',
+      'Text': table
+          .where((row) => !RegExp(r'^\|[\s:|-]+\|$').hasMatch(row.trim()))
+          .map((row) => row
+              .trim()
+              .replaceFirst(RegExp(r'^\|'), '')
+              .replaceFirst(RegExp(r'\|$'), '')
+              .split('|')
+              .map((cell) => cell.trim())
+              .join('\t'))
+          .join('\n'),
+      'URL': ''
+    });
+  }
+  if (code)
+    result.add({'Kind': 'code', 'Text': codeLines.join('\n'), 'URL': ''});
   return result;
 }
 
@@ -173,6 +264,8 @@ class _WorkspaceState extends State<Workspace> {
   bool registering = false;
   int selection = 0;
   List<Json> documents = [];
+  List<Json> workspaces = [];
+  String? activeWorkspaceId;
 
   @override
   void initState() {
@@ -199,12 +292,21 @@ class _WorkspaceState extends State<Workspace> {
     } finally {
       if (mounted) setState(() => busy = false);
     }
+    if (user != null && mounted) await maybeShowOnboarding();
   }
 
   Future<void> refresh() async {
     final result = await api.call('GET', 'documents') as List;
     documents = result.cast<Json>()
       ..sort((a, b) => (a['Slug'] as String).compareTo(b['Slug'] as String));
+    workspaces = (await api.call('GET', 'workspaces') as List).cast<Json>();
+    if (!workspaces.any((w) => w['ID'] == activeWorkspaceId)) {
+      final personal = workspaces.where((w) => w['Personal'] == true);
+      final selected = personal.isNotEmpty
+          ? personal.first
+          : (workspaces.isNotEmpty ? workspaces.first : null);
+      activeWorkspaceId = selected?['ID'] as String?;
+    }
   }
 
   Future<void> run(Future<void> Function() operation) async {
@@ -221,21 +323,48 @@ class _WorkspaceState extends State<Workspace> {
     }
   }
 
-  Future<void> authenticate() => run(() async {
-        final result =
-            await api.call('POST', registering ? 'register' : 'login', {
-          'Email': email.text,
-          'Password': password.text,
-          'Mobile': !kIsWeb,
-          if (registering) 'Username': username.text,
-          if (registering) 'Invite': invite.text,
-        }) as Json;
-        await api.setToken(result['Token'] as String?);
-        password.clear();
-        invite.clear();
-        user = result['Username'] as String;
-        await refresh();
-      });
+  Future<void> authenticate() async {
+    await run(() async {
+      final result =
+          await api.call('POST', registering ? 'register' : 'login', {
+        'Email': email.text,
+        'Password': password.text,
+        'Mobile': !kIsWeb,
+        if (registering) 'Username': username.text,
+        if (registering) 'Invite': invite.text,
+      }) as Json;
+      await api.setToken(result['Token'] as String?);
+      password.clear();
+      invite.clear();
+      user = result['Username'] as String;
+      await refresh();
+    });
+    if (user != null && mounted) await maybeShowOnboarding();
+  }
+
+  Future<void> maybeShowOnboarding() async {
+    try {
+      final me = await api.call('GET', 'me') as Json;
+      if (me['OnboardingCompleted'] != true && mounted) {
+        await Navigator.of(context).push(MaterialPageRoute<void>(
+          builder: (_) => UsageGuide(api: api, firstRun: true),
+        ));
+      }
+    } catch (_) {}
+  }
+
+  Future<void> openGuide() async {
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => UsageGuide(api: api),
+    ));
+  }
+
+  Future<void> openWorkspaces() async {
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => WorkspaceManager(api: api, username: user!),
+    ));
+    if (mounted) await run(refresh);
+  }
 
   Future<void> open(Json doc) async {
     await Navigator.of(context).push(MaterialPageRoute<void>(
@@ -262,6 +391,8 @@ class _WorkspaceState extends State<Workspace> {
     await run(() async {
       created = await api.call('POST', 'documents', {
         'Slug': input[1].trim(),
+        'Kind': 'document',
+        if (activeWorkspaceId != null) 'WorkspaceID': activeWorkspaceId,
         'Draft': {
           'Title': input[0],
           'Description': input[2],
@@ -276,6 +407,7 @@ class _WorkspaceState extends State<Workspace> {
   }
 
   void setSelection(int value) => setState(() => selection = value);
+  void setWorkspace(String? value) => setState(() => activeWorkspaceId = value);
   void switchAuth() => setState(() {
         registering = !registering;
         error = null;
@@ -293,6 +425,7 @@ class _WorkspaceState extends State<Workspace> {
     Json? created;
     await run(() async {
       created = await api.call('POST', 'documents', {
+        if (activeWorkspaceId != null) 'WorkspaceID': activeWorkspaceId,
         'Draft': {
           'Theme': theme,
           'Title': input[0],
@@ -300,6 +433,38 @@ class _WorkspaceState extends State<Workspace> {
           'Color': input[2],
           'Pages': [
             {'Slug': 'index', 'Title': '关于我', 'Blocks': <Json>[]},
+          ],
+        },
+      }) as Json;
+    });
+    if (created != null && mounted) await open(created!);
+  }
+
+  Future<void> createKnowledgeBase() async {
+    final input = await fields(context, '创建知识库', [
+      ('知识库名称', ''),
+      ('地址名称（小写字母、数字和连字符）', ''),
+      ('简介', ''),
+      ('主题色', '#3454d1'),
+    ]);
+    if (input == null || !mounted) return;
+    Json? created;
+    await run(() async {
+      created = await api.call('POST', 'documents', {
+        'Slug': input[1].trim(),
+        'Kind': 'knowledge',
+        if (activeWorkspaceId != null) 'WorkspaceID': activeWorkspaceId,
+        'Draft': {
+          'Title': input[0],
+          'Description': input[2],
+          'Color': input[3],
+          'Pages': [
+            {
+              'Slug': 'index',
+              'Title': '知识库首页',
+              'Category': '概览',
+              'Blocks': <Json>[]
+            }
           ],
         },
       }) as Json;
@@ -315,6 +480,8 @@ class _WorkspaceState extends State<Workspace> {
       await api.setToken(null);
       user = null;
       documents = [];
+      workspaces = [];
+      activeWorkspaceId = null;
     });
   }
 
@@ -391,18 +558,24 @@ class _EditorState extends State<Editor> {
   late Json doc = widget.initial;
   late Json draft = jsonDecode(jsonEncode(doc['Draft'])) as Json;
   late int version = doc['Version'] as int;
+  late final TextEditingController markdownController =
+      TextEditingController(text: blocksToMarkdown(blocks));
   final blockKeys = Expando<Key>();
   final uploaded = <String, Future<Uint8List>>{};
   List<Json> get pages => (draft['Pages'] as List).cast<Json>();
   Json get page => pages[pageIndex];
   List<Json> get blocks => (page['Blocks'] as List).cast<Json>();
-  String get path => 'documents/${doc['Slug']}';
-  bool get isBlog => (draft['Theme'] as String? ?? '').isNotEmpty;
+  String get owner => doc['Owner'] as String? ?? widget.username;
+  String get path => 'documents/$owner/${doc['Slug']}';
+  String get historyPath => 'projects/$owner/${doc['Slug']}/history';
+  bool get isBlog =>
+      doc['Kind'] == 'blog' || (draft['Theme'] as String? ?? '').isNotEmpty;
+  bool get isKnowledge => doc['Kind'] == 'knowledge';
   String get link {
     final management = kIsWeb ? Uri.base : Uri.parse(Api.origin);
     return Uri(
       scheme: 'https',
-      host: '${widget.username}.nbs.red',
+      host: '$owner.nbs.red',
       port: management.scheme == 'https' && management.port != 443
           ? management.port
           : null,
@@ -438,7 +611,63 @@ class _EditorState extends State<Editor> {
   void dispose() {
     debounce?.cancel();
     polling?.cancel();
+    markdownController.dispose();
     super.dispose();
+  }
+
+  void selectPage(int value) {
+    if (value < 0 || value >= pages.length) return;
+    setState(() {
+      pageIndex = value;
+      markdownController.value = TextEditingValue(
+        text: blocksToMarkdown(blocks),
+        selection:
+            TextSelection.collapsed(offset: blocksToMarkdown(blocks).length),
+      );
+    });
+  }
+
+  void insertMarkdown(String before, [String after = '']) {
+    final selection = markdownController.selection;
+    final text = markdownController.text;
+    final start = selection.isValid ? selection.start : text.length;
+    final end = selection.isValid ? selection.end : text.length;
+    final selected = text.substring(start, end);
+    final inner = selected.isEmpty ? '文本' : selected;
+    final replacement = '$before$inner$after';
+    final next = text.replaceRange(start, end, replacement);
+    final contentStart = start + before.length;
+    markdownController.value = TextEditingValue(
+      text: next,
+      selection: TextSelection(
+          baseOffset: contentStart, extentOffset: contentStart + inner.length),
+    );
+    change(() => page['Blocks'] = markdownToBlocks(next));
+  }
+
+  void insertBlock(String prefix) {
+    final selection = markdownController.selection;
+    final text = markdownController.text;
+    final offset = selection.isValid ? selection.start : text.length;
+    final lineStart = text.lastIndexOf('\n', offset - 1) + 1;
+    final insertion = '$prefix';
+    final next = text.replaceRange(lineStart, lineStart, insertion);
+    markdownController.value = TextEditingValue(
+        text: next,
+        selection: TextSelection.collapsed(offset: offset + insertion.length));
+    change(() => page['Blocks'] = markdownToBlocks(next));
+  }
+
+  void insertAtCursor(String value) {
+    final text = markdownController.text;
+    final offset = markdownController.selection.isValid
+        ? markdownController.selection.start
+        : text.length;
+    final next = text.replaceRange(offset, offset, value);
+    markdownController.value = TextEditingValue(
+        text: next,
+        selection: TextSelection.collapsed(offset: offset + value.length));
+    change(() => page['Blocks'] = markdownToBlocks(next));
   }
 
   void change(VoidCallback edit) {
@@ -457,8 +686,11 @@ class _EditorState extends State<Editor> {
     final snapshot = jsonDecode(jsonEncode(draft));
     setState(() => saving = true);
     try {
-      final update = await widget.api
-          .call('PUT', path, {'Version': version, 'Draft': snapshot}) as Json;
+      final update = await widget.api.call('PUT', path, {
+        'Version': version,
+        'Draft': snapshot,
+        'Source': 'autosave'
+      }) as Json;
       version = update['Version'] as int;
       saved = revision;
       doc = update;
@@ -477,6 +709,182 @@ class _EditorState extends State<Editor> {
       }
     }
   }
+
+  Future<void> saveHistoryPoint() async {
+    if (!await save()) return;
+    try {
+      await widget.api
+          .call('POST', historyPath, {'Version': version, 'Message': '手动保存版本'});
+      await showHistory();
+    } catch (e) {
+      if (mounted) setState(() => error = errorText(e));
+    }
+  }
+
+  Future<void> restoreHistory(Json item) async {
+    final id = item['ID'] as String;
+    try {
+      final detail = await widget.api.call('GET', '$historyPath/$id') as Json;
+      final snapshot = detail['Draft'] as Json;
+      final accepted = await showDialog<bool>(
+          context: context,
+          builder: (_) => AlertDialog(
+                title: Text('恢复版本 ${detail['Version']}？'),
+                content: SizedBox(
+                    width: 560,
+                    child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                              '将恢复“${snapshot['Title']}”的草稿。当前内容会先作为新历史版本保存，恢复不会自动发布。'),
+                          const SizedBox(height: 12),
+                          Container(
+                              height: 240,
+                              width: double.infinity,
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                  color: Colors.black.withValues(alpha: .035),
+                                  borderRadius: BorderRadius.circular(8)),
+                              child: SingleChildScrollView(
+                                  child: SelectableText((snapshot['Pages']
+                                          as List)
+                                      .cast<Json>()
+                                      .map((p) =>
+                                          '# ${p['Title']}\n\n${blocksToMarkdown((p['Blocks'] as List).cast<Json>())}')
+                                      .join('\n\n')))),
+                        ])),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(context, false),
+                      child: const Text('取消')),
+                  FilledButton(
+                      onPressed: () => Navigator.pop(context, true),
+                      child: const Text('恢复草稿'))
+                ],
+              ));
+      if (accepted != true || !mounted) return;
+      setState(() => busy = true);
+      doc = await widget.api.call(
+          'POST', '$historyPath/$id/restore', {'Version': version}) as Json;
+      draft = jsonDecode(jsonEncode(doc['Draft'])) as Json;
+      version = doc['Version'] as int;
+      changes = saved = 0;
+      pageIndex = 0;
+      markdownController.text = blocksToMarkdown(blocks);
+      if (mounted) setState(() {});
+    } catch (e) {
+      if (mounted) setState(() => error = errorText(e));
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> showHistory() async {
+    try {
+      final history = (await widget.api.call('GET', historyPath) as List)
+          .cast<Json>()
+          .reversed
+          .toList();
+      if (!mounted) return;
+      await showDialog<void>(
+          context: context,
+          builder: (context) => AlertDialog(
+                title: const Text('草稿历史版本'),
+                content: SizedBox(
+                    width: 520,
+                    height: 420,
+                    child: history.isEmpty
+                        ? const Center(child: Text('还没有历史版本'))
+                        : ListView(children: [
+                            for (final item in history)
+                              ListTile(
+                                leading: const Icon(Icons.history),
+                                title: Text(
+                                    '版本 ${item['Version']} · ${item['Message'] ?? item['Source']}'),
+                                subtitle: Text(
+                                    '${item['Author']} · ${item['CreatedAt']}'),
+                                trailing: TextButton(
+                                    onPressed: busy
+                                        ? null
+                                        : () async {
+                                            Navigator.pop(context);
+                                            await restoreHistory(item);
+                                          },
+                                    child: const Text('预览并恢复')),
+                              )
+                          ])),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(context),
+                      child: const Text('关闭'))
+                ],
+              ));
+    } catch (e) {
+      if (mounted) setState(() => error = errorText(e));
+    }
+  }
+
+  Widget formatTool(IconData icon, String label, VoidCallback action) =>
+      IconButton(
+        tooltip: label,
+        visualDensity: VisualDensity.compact,
+        onPressed: busy || saving ? null : action,
+        icon: Icon(icon, size: 20),
+      );
+
+  Widget formatToolbar() => SizedBox(
+        height: 48,
+        child: DecoratedBox(
+          decoration: const BoxDecoration(color: Colors.white),
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(children: [
+              const SizedBox(width: 10),
+              formatTool(
+                  Icons.format_bold, '粗体', () => insertMarkdown('**', '**')),
+              formatTool(
+                  Icons.format_italic, '斜体', () => insertMarkdown('*', '*')),
+              formatTool(Icons.format_underline, '下划线',
+                  () => insertMarkdown('++', '++')),
+              formatTool(Icons.strikethrough_s, '删除线',
+                  () => insertMarkdown('~~', '~~')),
+              const VerticalDivider(width: 10),
+              formatTool(Icons.title, '标题', () => insertBlock('## ')),
+              formatTool(
+                  Icons.exposure_plus_1, '上标', () => insertMarkdown('^{', '}')),
+              formatTool(Icons.exposure_minus_1, '下标',
+                  () => insertMarkdown('~{', '}')),
+              formatTool(Icons.format_quote, '引用', () => insertBlock('> ')),
+              formatTool(Icons.code, '代码块',
+                  () => insertMarkdown('\n```\n', '\n```\n')),
+              formatTool(Icons.link, '链接',
+                  () => insertMarkdown('[', '](https://example.com)')),
+              formatTool(
+                  Icons.image_outlined,
+                  '插入图片链接',
+                  () =>
+                      insertMarkdown('![', '](https://example.com/image.png)')),
+              formatTool(
+                  Icons.upload_file_outlined, '上传图片', () => addBlock('asset')),
+              formatTool(
+                  Icons.table_chart_outlined,
+                  '表格',
+                  () => insertAtCursor(
+                      '\n| 标题 | 标题 |\n| --- | --- |\n| 内容 | 内容 |\n')),
+              formatTool(
+                  Icons.format_list_bulleted, '无序列表', () => insertBlock('- ')),
+              formatTool(
+                  Icons.format_list_numbered, '有序列表', () => insertBlock('1. ')),
+              formatTool(Icons.checklist, '任务列表', () => insertBlock('- [ ] ')),
+              formatTool(Icons.horizontal_rule, '分隔线',
+                  () => insertAtCursor('\n---\n')),
+              formatTool(Icons.history, '历史版本', showHistory),
+              const SizedBox(width: 10),
+            ]),
+          ),
+        ),
+      );
 
   Future<void> settings() async {
     final result = await fields(context, '站点设置', [
@@ -513,26 +921,37 @@ class _EditorState extends State<Editor> {
 
   Future<void> editPage(bool adding) async {
     final article = isBlog && (adding || pageIndex > 0);
-    final label = article ? '文章' : (isBlog ? '个人介绍' : '页面');
+    final knowledgeArticle = isKnowledge && (adding || pageIndex > 0);
+    final label = article || knowledgeArticle
+        ? '文章'
+        : (isBlog
+            ? '个人介绍'
+            : isKnowledge
+                ? '分类首页'
+                : '页面');
     final date = DateTime.now().toIso8601String().substring(0, 10);
     final input = await fields(context, adding ? '添加$label' : '编辑$label', [
       ('标题', adding ? '' : page['Title'] as String),
       if (adding) ('地址名称（小写字母、数字和连字符）', ''),
-      if (article) ...[
+      if (article || knowledgeArticle) ...[
         ('摘要', adding ? '' : page['Summary'] as String? ?? ''),
-        ('发布日期（YYYY-MM-DD）', adding ? date : page['Date'] as String? ?? date),
+        if (article)
+          ('发布日期（YYYY-MM-DD）', adding ? date : page['Date'] as String? ?? date),
+        if (knowledgeArticle)
+          ('分类', adding ? '未分类' : page['Category'] as String? ?? '未分类'),
         ('标签（使用逗号分隔）', adding ? '' : ((page['Tags'] as List?) ?? []).join('，')),
       ],
     ]);
     if (input == null || !mounted) return;
     change(() {
-      final offset = adding ? 2 : 1;
+      var offset = adding ? 2 : 1;
       final values = <String, dynamic>{
         'Title': input[0],
-        if (article) ...{
-          'Summary': input[offset],
-          'Date': input[offset + 1],
-          'Tags': input[offset + 2]
+        if (article || knowledgeArticle) ...{
+          'Summary': input[offset++],
+          if (article) 'Date': input[offset++],
+          if (knowledgeArticle) 'Category': input[offset++],
+          'Tags': input[offset]
               .split(RegExp('[,，]'))
               .map((tag) => tag.trim())
               .where((tag) => tag.isNotEmpty)
@@ -546,6 +965,12 @@ class _EditorState extends State<Editor> {
         page.addAll(values);
       }
     });
+    if (adding && mounted) {
+      final content = blocksToMarkdown(blocks);
+      markdownController.value = TextEditingValue(
+          text: content,
+          selection: TextSelection.collapsed(offset: content.length));
+    }
   }
 
   Future<void> addBlock(String kind) async {
@@ -572,8 +997,12 @@ class _EditorState extends State<Editor> {
       if (!mounted || !pages.contains(target)) return;
       final id = response['ID'] as String;
       uploaded[id] = Future.value(image.bytes!);
-      change(() => (target['Blocks'] as List)
-          .add({'Kind': 'asset', 'Text': image.name, 'URL': id}));
+      final targetBlocks = target['Blocks'] as List<Json>;
+      targetBlocks.add({'Kind': 'asset', 'Text': image.name, 'URL': id});
+      final next = blocksToMarkdown(targetBlocks);
+      markdownController.value = TextEditingValue(
+          text: next, selection: TextSelection.collapsed(offset: next.length));
+      change(() {});
     } catch (e) {
       if (mounted) setState(() => error = errorText(e));
     } finally {
@@ -586,7 +1015,6 @@ class _EditorState extends State<Editor> {
         pageIndex += delta;
         pages.insert(pageIndex, item);
       });
-
   List<List<String>> tableRows(Json block) => (block['Text'] as String)
       .split('\n')
       .map((line) => line.split('\t'))
@@ -676,25 +1104,29 @@ class _EditorState extends State<Editor> {
           if (isBlog && pageIndex > 0)
             ListTile(
               dense: true,
-              title: Text(page['Title'] as String, maxLines: 1, overflow: TextOverflow.ellipsis),
-              subtitle: Text('${page['Date'] ?? ''} · ${(page['Tags'] as List? ?? []).join('、')}'),
-              trailing: TextButton(onPressed: () => editPage(false), child: const Text('文章信息')),
+              title: Text(page['Title'] as String,
+                  maxLines: 1, overflow: TextOverflow.ellipsis),
+              subtitle: Text(
+                  '${page['Date'] ?? ''} · ${(page['Tags'] as List? ?? []).join('、')}'),
+              trailing: TextButton(
+                  onPressed: () => editPage(false), child: const Text('文章信息')),
             ),
           Expanded(
-            child: TextFormField(
-              key: ValueKey('markdown-$pageIndex'),
-              initialValue: blocksToMarkdown(blocks),
+            child: TextField(
+              controller: markdownController,
               expands: true,
               maxLines: null,
               minLines: null,
               textAlignVertical: TextAlignVertical.top,
-              style: const TextStyle(fontFamily: 'monospace', fontSize: 14, height: 1.6),
+              style: const TextStyle(
+                  fontFamily: 'monospace', fontSize: 14, height: 1.6),
               decoration: const InputDecoration(
                 hintText: '从这里开始编写。输入 # 标题、- 列表或普通段落…',
                 border: InputBorder.none,
                 contentPadding: EdgeInsets.all(20),
               ),
-              onChanged: (value) => change(() => page['Blocks'] = markdownToBlocks(value)),
+              onChanged: (value) =>
+                  change(() => page['Blocks'] = markdownToBlocks(value)),
             ),
           ),
         ],
@@ -707,30 +1139,63 @@ class _EditorState extends State<Editor> {
           length: 2,
           child: Column(children: [
             const TabBar(tabs: [Tab(text: '文件'), Tab(text: '站点属性')]),
-            Expanded(child: TabBarView(children: [
+            Expanded(
+                child: TabBarView(children: [
               Column(children: [
-                Expanded(child: ListView.builder(
+                Expanded(
+                    child: ListView.builder(
                   itemCount: pages.length,
                   itemBuilder: (context, index) => ListTile(
                     dense: true,
                     selected: pageIndex == index,
-                    leading: Icon(isBlog && index > 0 ? Icons.article_outlined : Icons.description_outlined),
-                    title: Text('${pages[index]['Slug']}.md', maxLines: 1, overflow: TextOverflow.ellipsis),
-                    subtitle: Text(pages[index]['Title'] as String, maxLines: 1, overflow: TextOverflow.ellipsis),
-                    onTap: () => setState(() => pageIndex = index),
+                    leading: Icon(isBlog && index > 0
+                        ? Icons.article_outlined
+                        : Icons.description_outlined),
+                    title: Text('${pages[index]['Slug']}.md',
+                        maxLines: 1, overflow: TextOverflow.ellipsis),
+                    subtitle: Text(pages[index]['Title'] as String,
+                        maxLines: 1, overflow: TextOverflow.ellipsis),
+                    onTap: () => selectPage(index),
                   ),
                 )),
-                TextButton.icon(onPressed: () => editPage(true), icon: const Icon(Icons.add), label: Text(isBlog ? '新增文章' : '新增页面')),
+                TextButton.icon(
+                    onPressed: () => editPage(true),
+                    icon: const Icon(Icons.add),
+                    label: Text(isBlog ? '新增文章' : '新增页面')),
               ]),
               ListView(padding: const EdgeInsets.all(16), children: [
-                const Text('网站默认文案', style: TextStyle(fontWeight: FontWeight.w700)),
+                const Text('网站默认文案',
+                    style: TextStyle(fontWeight: FontWeight.w700)),
                 const SizedBox(height: 12),
-                TextFormField(initialValue: draft['Title'] as String, decoration: const InputDecoration(labelText: '站点标题'), onChanged: (v) => change(() => draft['Title'] = v)),
-                TextFormField(initialValue: draft['Description'] as String, maxLines: 3, decoration: const InputDecoration(labelText: '简介'), onChanged: (v) => change(() => draft['Description'] = v)),
-                TextFormField(initialValue: draft['Banner'] as String? ?? '', decoration: const InputDecoration(labelText: '首图 Banner URL'), onChanged: (v) => change(() => draft['Banner'] = v)),
-                TextFormField(initialValue: draft['Color'] as String, decoration: const InputDecoration(labelText: '主题色'), onChanged: (v) => change(() => draft['Color'] = v)),
-                if (isBlog) Padding(padding: const EdgeInsets.only(top: 12), child: OutlinedButton.icon(onPressed: changeTheme, icon: const Icon(Icons.palette_outlined), label: Text('博客主题：${blogThemes[draft['Theme']]?.$1 ?? '切换'}'))),
-                const Padding(padding: EdgeInsets.only(top: 12), child: Text('文案和主题属性会随草稿自动保存。')),
+                TextFormField(
+                    initialValue: draft['Title'] as String,
+                    decoration: const InputDecoration(labelText: '站点标题'),
+                    onChanged: (v) => change(() => draft['Title'] = v)),
+                TextFormField(
+                    initialValue: draft['Description'] as String,
+                    maxLines: 3,
+                    decoration: const InputDecoration(labelText: '简介'),
+                    onChanged: (v) => change(() => draft['Description'] = v)),
+                TextFormField(
+                    initialValue: draft['Banner'] as String? ?? '',
+                    decoration:
+                        const InputDecoration(labelText: '首图 Banner URL'),
+                    onChanged: (v) => change(() => draft['Banner'] = v)),
+                TextFormField(
+                    initialValue: draft['Color'] as String,
+                    decoration: const InputDecoration(labelText: '主题色'),
+                    onChanged: (v) => change(() => draft['Color'] = v)),
+                if (isBlog)
+                  Padding(
+                      padding: const EdgeInsets.only(top: 12),
+                      child: OutlinedButton.icon(
+                          onPressed: changeTheme,
+                          icon: const Icon(Icons.palette_outlined),
+                          label: Text(
+                              '博客主题：${blogThemes[draft['Theme']]?.$1 ?? '切换'}'))),
+                const Padding(
+                    padding: EdgeInsets.only(top: 12),
+                    child: Text('文案和主题属性会随草稿自动保存。')),
               ]),
             ])),
           ]),
@@ -787,7 +1252,19 @@ class _EditorState extends State<Editor> {
       case 'heading':
         return Text(text, style: Theme.of(context).textTheme.titleLarge);
       case 'list':
-        return Text(text.split('\n').map((line) => '• $line').join('\n'));
+        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          for (final line in text.split('\n'))
+            Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('• '),
+                      Expanded(
+                          child: inlinePreview(line.replaceFirst(
+                              RegExp(r'^(?:[-*+] |\d+\. )'), '')))
+                    ]))
+        ]);
       case 'code':
         return Card(
             child: Padding(
@@ -814,9 +1291,54 @@ class _EditorState extends State<Editor> {
                   ])
               ],
             ));
+      case 'rule':
+        return const Divider(height: 16);
       default:
-        return SelectableText(text);
+        return inlinePreview(text);
     }
+  }
+
+  Widget inlinePreview(String source) {
+    final pattern = RegExp(
+        r'(\*\*.+?\*\*|~~.+?~~|\+\+.+?\+\+|\^\{.+?\}|~\{.+?\}|\*.+?\*|`.+?`)');
+    final spans = <TextSpan>[];
+    var offset = 0;
+    for (final match in pattern.allMatches(source)) {
+      if (match.start > offset)
+        spans.add(TextSpan(text: source.substring(offset, match.start)));
+      final token = match.group(0)!;
+      var inner = token;
+      TextStyle? style;
+      if (token.startsWith('**')) {
+        inner = token.substring(2, token.length - 2);
+        style = const TextStyle(fontWeight: FontWeight.bold);
+      } else if (token.startsWith('~~')) {
+        inner = token.substring(2, token.length - 2);
+        style = const TextStyle(decoration: TextDecoration.lineThrough);
+      } else if (token.startsWith('++')) {
+        inner = token.substring(2, token.length - 2);
+        style = const TextStyle(decoration: TextDecoration.underline);
+      } else if (token.startsWith('^{')) {
+        inner = token.substring(2, token.length - 1);
+        style = const TextStyle(fontSize: 11, height: .7);
+      } else if (token.startsWith('~{')) {
+        inner = token.substring(2, token.length - 1);
+        style = const TextStyle(fontSize: 11, height: 1.4);
+      } else if (token.startsWith('*')) {
+        inner = token.substring(1, token.length - 1);
+        style = const TextStyle(fontStyle: FontStyle.italic);
+      } else if (token.startsWith('`')) {
+        inner = token.substring(1, token.length - 1);
+        style = const TextStyle(
+            fontFamily: 'monospace', backgroundColor: Color(0xffeef1f6));
+      }
+      spans.add(TextSpan(text: inner, style: style));
+      offset = match.end;
+    }
+    if (offset < source.length)
+      spans.add(TextSpan(text: source.substring(offset)));
+    return SelectableText.rich(
+        TextSpan(style: DefaultTextStyle.of(context).style, children: spans));
   }
 
   @override
@@ -843,6 +1365,7 @@ class _EditorState extends State<Editor> {
           }
         },
         child: Scaffold(
+          endDrawer: Drawer(child: SafeArea(child: fileAndProperties())),
           appBar: AppBar(
               title: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -856,6 +1379,12 @@ class _EditorState extends State<Editor> {
                         style: Theme.of(context).textTheme.labelMedium),
                   ]),
               actions: [
+                if (MediaQuery.sizeOf(context).width < 1100)
+                  Builder(
+                      builder: (context) => IconButton(
+                          onPressed: () => Scaffold.of(context).openEndDrawer(),
+                          tooltip: '文件与站点属性',
+                          icon: const Icon(Icons.folder_open_outlined))),
                 IconButton(
                     onPressed: busy ? null : settings,
                     tooltip: '站点设置',
@@ -897,8 +1426,7 @@ class _EditorState extends State<Editor> {
                             isExpanded: true,
                             value: pageIndex,
                             onChanged: (value) {
-                              if (value != null)
-                                setState(() => pageIndex = value);
+                              if (value != null) selectPage(value);
                             },
                             items: [
                               for (var i = 0; i < pages.length; i++)
@@ -957,17 +1485,26 @@ class _EditorState extends State<Editor> {
                         child: const Text('发布')),
                   ]),
             ),
+            formatToolbar(),
             const Divider(),
             Expanded(child: LayoutBuilder(builder: (context, size) {
-              if (size.maxWidth >= 840) {
+              if (size.maxWidth >= 1100) {
                 return Row(children: [
-                  Expanded(child: Row(children: [
+                  Expanded(
+                      child: Row(children: [
                     Expanded(child: editing()),
                     const VerticalDivider(width: 1),
                     Expanded(child: rendered()),
                   ])),
                   const VerticalDivider(width: 1),
                   fileAndProperties(),
+                ]);
+              }
+              if (size.maxWidth >= 760) {
+                return Row(children: [
+                  Expanded(child: editing()),
+                  const VerticalDivider(width: 1),
+                  Expanded(child: rendered()),
                 ]);
               }
               return Column(children: [
@@ -981,3 +1518,4 @@ class _EditorState extends State<Editor> {
         ),
       );
 }
+
