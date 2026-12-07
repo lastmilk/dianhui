@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -42,7 +43,7 @@ func validateDraft(d Draft) error {
 				return bad(400, "内容块超过 16 KiB")
 			}
 			switch b.Kind {
-			case "paragraph", "heading", "list", "table", "code", "tip":
+			case "paragraph", "heading", "list", "table", "code", "tip", "rule":
 				if b.URL != "" {
 					return bad(400, "该内容块不接受链接")
 				}
@@ -80,6 +81,46 @@ func literal(s string) string {
 
 var themeText = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\"", "&quot;", "'", "&#39;")
 
+// safeInline preserves a small set of formatting tokens while escaping all
+// user text. Raw HTML, links, Vue expressions and arbitrary Markdown remain text.
+func safeInline(s string) string {
+	tokens := []struct{ open, close, htmlOpen, htmlClose string }{
+		{"**", "**", "", ""}, {"~~", "~~", "", ""}, {"++", "++", "<u>", "</u>"},
+		{"^{", "}", "<sup>", "</sup>"}, {"~{", "}", "<sub>", "</sub>"}, {"*", "*", "", ""}, {"`", "`", "", ""},
+	}
+	var out strings.Builder
+	for len(s) > 0 {
+		best, at, end := -1, len(s), -1
+		for i, token := range tokens {
+			p := strings.Index(s, token.open)
+			if p >= 0 && p < at {
+				q := strings.Index(s[p+len(token.open):], token.close)
+				if q > 0 {
+					best, at, end = i, p, p+len(token.open)+q
+				}
+			}
+		}
+		if best < 0 {
+			out.WriteString(themeText.Replace(s))
+			break
+		}
+		t := tokens[best]
+		out.WriteString(themeText.Replace(s[:at]))
+		out.WriteString(t.htmlOpen)
+		if t.htmlOpen == "" {
+			out.WriteString(t.open)
+		}
+		inner := s[at+len(t.open) : end]
+		out.WriteString(themeText.Replace(inner))
+		if t.htmlClose == "" {
+			out.WriteString(t.close)
+		}
+		out.WriteString(t.htmlClose)
+		s = s[end+len(t.close):]
+	}
+	return strings.ReplaceAll(out.String(), "\n", " ")
+}
+
 func markdown(page Page) string {
 	return renderMarkdown(page, false)
 }
@@ -90,11 +131,21 @@ func renderMarkdown(page Page, blog bool) string {
 	for _, b := range page.Blocks {
 		switch b.Kind {
 		case "heading":
-			fmt.Fprintf(&out, "## %s\n", literal(b.Text))
+			fmt.Fprintf(&out, "## %s\n", safeInline(b.Text))
 		case "list":
 			for _, line := range strings.Split(b.Text, "\n") {
-				fmt.Fprintf(&out, "- %s\n", literal(line))
+				trimmed := strings.TrimSpace(line)
+				if matched, _ := regexp.MatchString(`^\d+\.\s+`, trimmed); matched {
+					prefix := trimmed[:strings.Index(trimmed, ".")+1]
+					fmt.Fprintf(&out, "%s %s\n", prefix, safeInline(strings.TrimSpace(strings.TrimPrefix(trimmed, prefix))))
+				} else if strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* ") || strings.HasPrefix(trimmed, "+ ") {
+					fmt.Fprintf(&out, "- %s\n", safeInline(strings.TrimSpace(trimmed[2:])))
+				} else {
+					fmt.Fprintf(&out, "- %s\n", safeInline(line))
+				}
 			}
+		case "rule":
+			out.WriteString("---\n")
 		case "table":
 			rows := strings.Split(b.Text, "\n")
 			columns := len(strings.Split(rows[0], "\t"))
@@ -117,9 +168,9 @@ func renderMarkdown(page Page, blog bool) string {
 			fmt.Fprintf(&out, "<pre v-pre><code>%s</code></pre>\n", code)
 		case "tip":
 			if blog {
-				fmt.Fprintf(&out, "> %s\n", literal(b.Text))
+				fmt.Fprintf(&out, "> %s\n", safeInline(b.Text))
 			} else {
-				fmt.Fprintf(&out, "::: tip\n%s\n:::\n", literal(b.Text))
+				fmt.Fprintf(&out, "::: tip\n%s\n:::\n", safeInline(b.Text))
 			}
 		case "link", "image":
 			target := strings.NewReplacer("(", "%28", ")", "%29", "{", "%7B", "}", "%7D").Replace(b.URL)
@@ -135,7 +186,7 @@ func renderMarkdown(page Page, blog bool) string {
 			fmt.Fprintf(&out, "![%s](%s/media/%s.png)\n", literal(b.Text), base, b.URL)
 		default:
 			for _, line := range strings.Split(b.Text, "\n") {
-				fmt.Fprintf(&out, "%s\n", literal(line))
+				fmt.Fprintf(&out, "%s\n", safeInline(line))
 			}
 		}
 		out.WriteString("\n")
@@ -150,6 +201,8 @@ func source(site string, j Job) error {
 	}
 	sidebar := make([]map[string]string, 0, len(j.Draft.Pages))
 	nav := make([]map[string]string, 0, len(j.Draft.Pages))
+	knowledgeGroups := map[string][]map[string]string{}
+	knowledgeOrder := []string{}
 	for _, p := range j.Draft.Pages {
 		link := "/" + p.Slug
 		if p.Slug == "index" {
@@ -157,6 +210,16 @@ func source(site string, j Job) error {
 		}
 		entry := map[string]string{"text": themeText.Replace(p.Title), "link": link}
 		sidebar = append(sidebar, entry)
+		if j.Kind == "knowledge" {
+			category := strings.TrimSpace(p.Category)
+			if category == "" {
+				category = "未分类"
+			}
+			if _, exists := knowledgeGroups[category]; !exists {
+				knowledgeOrder = append(knowledgeOrder, category)
+			}
+			knowledgeGroups[category] = append(knowledgeGroups[category], entry)
+		}
 		if p.Slug == "index" || p.Nav {
 			nav = append(nav, entry)
 		}
@@ -164,10 +227,22 @@ func source(site string, j Job) error {
 			return err
 		}
 	}
+	var sidebarConfig any = sidebar
+	if j.Kind == "knowledge" {
+		groups := make([]map[string]any, 0, len(knowledgeOrder))
+		for _, category := range knowledgeOrder {
+			groups = append(groups, map[string]any{"text": themeText.Replace(category), "items": knowledgeGroups[category]})
+		}
+		sidebarConfig = groups
+	}
+	themeConfig := map[string]any{"siteTitle": themeText.Replace(j.Draft.Title), "sidebar": sidebarConfig, "nav": nav}
+	if j.Kind == "knowledge" {
+		themeConfig["search"] = map[string]any{"provider": "local"}
+	}
 	settings, err := json.Marshal(map[string]any{
 		"title": j.Draft.Title, "description": themeText.Replace(j.Draft.Description), "base": "/" + j.Slug + "/",
 		"outDir": "/out", "cacheDir": "/tmp/vitepress-cache", "metaChunk": true, "lang": "zh-CN",
-		"themeConfig": map[string]any{"siteTitle": themeText.Replace(j.Draft.Title), "sidebar": sidebar, "nav": nav},
+		"themeConfig": themeConfig,
 	})
 	if err != nil {
 		return err
@@ -475,3 +550,4 @@ func (a *App) collectDeletedAssets() {
 		log.Printf("asset cleanup: %v", err)
 	}
 }
+
