@@ -350,12 +350,9 @@ func markdownBlocks(source string) []Block {
 			} else {
 				blocks = append(blocks, Block{Kind: "paragraph", Text: line})
 			}
-		case strings.HasPrefix(line, "### "):
-			blocks = append(blocks, Block{Kind: "heading", Text: strings.TrimPrefix(line, "### ")})
-		case strings.HasPrefix(line, "## "):
-			blocks = append(blocks, Block{Kind: "heading", Text: strings.TrimPrefix(line, "## ")})
-		case strings.HasPrefix(line, "# "):
-			blocks = append(blocks, Block{Kind: "heading", Text: strings.TrimPrefix(line, "# ")})
+		case regexp.MustCompile(`^#{1,6}(?:[ \t]+|\S)`).MatchString(line):
+			m := regexp.MustCompile(`^(#{1,6})[ \t]*(.*?)[ \t]*#*[ \t]*$`).FindStringSubmatch(line)
+			blocks = append(blocks, Block{Kind: "heading", Text: m[2], Level: len(m[1])})
 		case strings.HasPrefix(line, "- ") || strings.HasPrefix(line, "* ") || strings.HasPrefix(line, "+ ") || orderedList.MatchString(line):
 			blocks = append(blocks, Block{Kind: "list", Text: line})
 		case strings.HasPrefix(line, "> "):
@@ -370,4 +367,3 @@ func markdownBlocks(source string) []Block {
 	}
 	return blocks
 }
-
