@@ -23,7 +23,10 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
-type Block struct{ Kind, Text, URL string }
+type Block struct {
+	Kind, Text, URL string
+	Level           int
+}
 type Page struct {
 	Slug, Title             string
 	Blocks                  []Block
@@ -737,6 +740,9 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		if r.URL.Path == "/" || r.URL.Path == "/app" || r.URL.Path == "/app/" || r.URL.Path == "/app/index.html" || r.URL.Path == "/app/flutter_bootstrap.js" || r.URL.Path == "/app/flutter_service_worker.js" {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
 		if r.URL.Path == "/app" {
 			http.Redirect(w, r, "/app/", http.StatusPermanentRedirect)
 			return
@@ -744,9 +750,6 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/app/") {
 			http.StripPrefix("/app", http.FileServer(http.Dir(env("DIANHUI_WEB", "client/build/web")))).ServeHTTP(w, r)
 			return
-		}
-		if r.URL.Path == "/flutter_service_worker.js" || r.URL.Path == "/" {
-			w.Header().Set("Cache-Control", "no-cache")
 		}
 		http.FileServer(http.Dir(env("DIANHUI_SITE", "site/dist"))).ServeHTTP(w, r)
 		return
@@ -879,4 +882,3 @@ func main() {
 	server := &http.Server{Addr: env("DIANHUI_LISTEN", "127.0.0.1:8080"), Handler: a, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	log.Fatal(server.ListenAndServe())
 }
-
