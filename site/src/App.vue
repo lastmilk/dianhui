@@ -29,6 +29,9 @@ const blogThemes = ['Mizuki', 'Fuwari', 'AstroPaper', 'AnZhiYU', 'PaperMod']
           <a href="#workflow">工作流程</a>
           <a href="#personal-blog">个人博客</a>
           <a href="#developer-tools">Git 与 AI</a>
+          <a href="#knowledge">知识库</a>
+          <a href="#downloads">客户端下载</a>
+          <a href="#help">新手指南</a>
           <a href="#accounts">账户权益</a>
         </nav>
         <n-button tag="a" href="/app/" secondary type="primary" class="top-action">进入工作台 <span aria-hidden="true">↗</span></n-button>
@@ -126,6 +129,43 @@ const blogThemes = ['Mizuki', 'Fuwari', 'AstroPaper', 'AnZhiYU', 'PaperMod']
         </div>
       </section>
 
+      <section id="knowledge" class="blog-section">
+        <div class="frame section">
+          <p class="eyebrow"><span></span> 团队知识库</p>
+          <h2>把团队经验整理成可搜索的知识</h2>
+          <div class="cards">
+            <n-card class="info-card" :bordered="false"><h3>分类文章</h3><p>按分类组织知识条目，发布后支持站内搜索，适合团队手册、FAQ 与流程说明。</p></n-card>
+            <n-card class="info-card" :bordered="false"><h3>协作工作区</h3><p>个人项目与团队项目统一管理，可邀请成员并设置查看、编辑、发布和管理权限。</p></n-card>
+            <n-card class="info-card" :bordered="false"><h3>按工作区计量</h3><p>团队站点与文件空间计入工作区所有者的资源配额，成员共享同一项目空间。</p></n-card>
+          </div>
+          <n-button tag="a" type="primary" size="large" href="/app/" class="bottom-action">创建团队知识库 <span aria-hidden="true">↗</span></n-button>
+        </div>
+      </section>
+
+      <section id="downloads" class="frame section">
+        <p class="eyebrow"><span></span> 多端使用</p>
+        <h2>浏览器、桌面与移动端</h2>
+        <p class="lead">网页版会根据屏幕自动调整编辑布局；也可下载 Windows 客户端或 Android 安装包。</p>
+        <div class="cards download-cards">
+          <n-card class="info-card" :bordered="false"><p class="card-label">Windows x64</p><h3>便携版</h3><p>下载 ZIP，解压后运行 dianhui.exe。</p><n-button tag="a" type="primary" href="https://github.com/lastmilk/dianhui/releases/latest/download/dianhui-windows-x64.zip">下载 Windows</n-button></n-card>
+          <n-card class="info-card" :bordered="false"><p class="card-label">Android</p><h3>APK 安装包</h3><p>下载 APK 并按设备提示安装。</p><n-button tag="a" type="primary" href="https://github.com/lastmilk/dianhui/releases/latest/download/dianhui-android.apk">下载 Android</n-button></n-card>
+          <n-card class="info-card planned" :bordered="false"><p class="card-label">未来计划适配</p><h3>macOS 与 iOS</h3><p>这两个平台暂未提供安装包。</p><n-button disabled>敬请期待</n-button></n-card>
+        </div>
+      </section>
+
+      <section id="help" class="account-section">
+        <div class="frame section">
+          <p class="eyebrow"><span></span> 新手指南与使用文档</p>
+          <h2>第一次使用，从一个小站点开始</h2>
+          <div class="cards">
+            <n-card class="info-card" :bordered="false"><h3>1. 创建项目</h3><p>选择文档站、个人博客或知识库，再设置标题和站点地址。</p></n-card>
+            <n-card class="info-card" :bordered="false"><h3>2. 编写页面</h3><p>在编辑器输入内容，使用工具栏排版；右侧文件与属性面板管理页面和站点介绍。</p></n-card>
+            <n-card class="info-card" :bordered="false"><h3>3. 保存并发布</h3><p>草稿自动保存。发布前检查预览，之后可从历史版本恢复草稿。</p></n-card>
+          </div>
+          <p class="help-note">团队协作：创建团队工作区 → 邀请成员邮箱 → 对项目授予所需角色。Git 与 MCP 凭据可在个人中心按项目单独配置。</p>
+        </div>
+      </section>
+
       <section id="accounts" class="account-section">
         <div class="frame section">
           <p class="eyebrow"><span></span> 账户权益</p>
@@ -150,3 +190,4 @@ const blogThemes = ['Mizuki', 'Fuwari', 'AstroPaper', 'AnZhiYU', 'PaperMod']
     <footer class="frame footer"><a href="/" class="brand"><span class="mark" aria-hidden="true">点</span>点汇文档</a><a href="/app/">云端工作台 ↗</a></footer>
   </n-config-provider>
 </template>
+
