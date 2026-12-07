@@ -57,6 +57,9 @@ h2 { font-size: clamp(31px, 4vw, 46px); line-height: 1.24; letter-spacing: -.04e
 .quota { margin-bottom: 8px; }
 .quota strong { font-size: 24px; color: #3057c9; }
 .bottom-action { margin-top: 23px; }
+.download-cards .n-button { margin-top: 18px; min-height: 42px; }
+.planned { background: #f7f8fb !important; }
+.help-note { margin-top: 22px; max-width: 52em; color: #4a5b7b; }
 .footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding-block: 22px; color: #4a5b7b; }
 @media (max-width: 760px) {
   .frame { width: min(600px, calc(100% - 32px)); }
@@ -66,3 +69,4 @@ h2 { font-size: clamp(31px, 4vw, 46px); line-height: 1.24; letter-spacing: -.04e
   .top-inner { gap: 12px; }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+
