@@ -11,7 +11,8 @@ func (a *App) gitSettings(w http.ResponseWriter, r *http.Request, s *State, user
 	credential, configured := s.GitCredentials[user]
 	switch {
 	case action == "credentials" && r.Method == "GET":
-		projects := make([]map[string]any, 0, len(s.Documents[user]))
+		available := accessibleProjects(s, user)
+		projects := make([]map[string]any, 0, len(available))
 		legacyUsername := ""
 		for address, account := range s.Accounts {
 			if account.Username == user {
@@ -19,9 +20,17 @@ func (a *App) gitSettings(w http.ResponseWriter, r *http.Request, s *State, user
 				break
 			}
 		}
-		for slug, doc := range s.Documents[user] {
-			p := credential.Scopes[slug]
-			projects = append(projects, map[string]any{"Slug": slug, "Title": doc.Draft.Title, "Read": p.Read, "Write": p.Write})
+		for _, doc := range available {
+			owner := doc.Owner
+			if owner == "" {
+				owner = user
+			}
+			key := projectKey(owner, doc.Slug)
+			p := credential.Scopes[key]
+			if owner == user && !p.Read && !p.Write {
+				p = credential.Scopes[doc.Slug]
+			}
+			projects = append(projects, map[string]any{"Owner": owner, "Slug": doc.Slug, "ResourceKey": key, "Title": doc.Draft.Title, "Read": p.Read, "Write": p.Write})
 		}
 		if credential.Username == "" {
 			if s.Moderation[user].GitLockedDown {
@@ -40,8 +49,18 @@ func (a *App) gitSettings(w http.ResponseWriter, r *http.Request, s *State, user
 			return bad(400, "至少选择一个项目权限")
 		}
 		for slug, permission := range in.Scopes {
-			if _, ok := s.Documents[user][slug]; !ok {
-				return bad(400, "权限中包含不属于当前账户的项目")
+			owner, projectSlug := user, slug
+			if a, b, ok := strings.Cut(slug, "/"); ok {
+				owner, projectSlug = a, b
+			}
+			if _, ok := s.Documents[owner][projectSlug]; !ok || permission.Read && !projectPermission(s, user, owner, projectSlug, "read") || permission.Write && !projectPermission(s, user, owner, projectSlug, "write") {
+				return bad(400, "权限中包含你无权访问或编辑的项目")
+			}
+			key := projectKey(owner, projectSlug)
+			if key != slug {
+				delete(in.Scopes, slug)
+				in.Scopes[key] = permission
+				slug = key
 			}
 			if !permission.Read && !permission.Write {
 				delete(in.Scopes, slug)
@@ -101,3 +120,4 @@ func appBaseURL() string {
 func gitPasswordMatches(input string, credential GitCredential) bool {
 	return subtle.ConstantTimeCompare([]byte(password(input, credential.Salt)), []byte(credential.Hash)) == 1
 }
+
