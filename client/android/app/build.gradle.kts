@@ -1,12 +1,14 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
 
-val signingProperties = java.util.Properties()
+val signingProperties = Properties()
 val signingFile = rootProject.file("key.properties")
-if (signingFile.exists()) signingFile.inputStream().use(signingProperties::load)
+if (signingFile.exists()) signingFile.inputStream().use { signingProperties.load(it) }
 
 android {
     namespace = "red.nbs.dianhui"
@@ -60,4 +62,3 @@ kotlin {
 flutter {
     source = "../.."
 }
-
