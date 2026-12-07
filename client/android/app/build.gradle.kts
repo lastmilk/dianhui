@@ -4,6 +4,10 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+val signingProperties = java.util.Properties()
+val signingFile = rootProject.file("key.properties")
+if (signingFile.exists()) signingFile.inputStream().use(signingProperties::load)
+
 android {
     namespace = "red.nbs.dianhui"
     compileSdk = flutter.compileSdkVersion
@@ -31,9 +35,18 @@ android {
 
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            val releaseStore = System.getenv("ANDROID_KEYSTORE_PATH")
+                ?: signingProperties.getProperty("storeFile")
+            if (!releaseStore.isNullOrBlank()) {
+                signingConfig = signingConfigs.create("release") {
+                    storeFile = file(releaseStore)
+                    storePassword = System.getenv("ANDROID_STORE_PASSWORD") ?: signingProperties.getProperty("storePassword")
+                    keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: signingProperties.getProperty("keyAlias")
+                    keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: signingProperties.getProperty("keyPassword")
+                }
+            } else {
+                throw GradleException("Release signing is not configured. See client/README-release.md")
+            }
         }
     }
 }
@@ -47,3 +60,4 @@ kotlin {
 flutter {
     source = "../.."
 }
+
