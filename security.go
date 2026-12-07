@@ -90,13 +90,66 @@ func normalizeState(s *State) {
 	if s.Moderation == nil {
 		s.Moderation = map[string]ModerationState{}
 	}
+	if s.Workspaces == nil {
+		s.Workspaces = map[string]Workspace{}
+	}
+	if s.WorkspaceInvites == nil {
+		s.WorkspaceInvites = map[string]WorkspaceInvite{}
+	}
+	if s.ProjectRoles == nil {
+		s.ProjectRoles = map[string]map[string]string{}
+	}
+	if s.Histories == nil {
+		s.Histories = map[string][]HistoryRevision{}
+	}
+	// Existing accounts and projects are migrated lazily into a personal workspace.
+	for _, account := range s.Accounts {
+		if account.Username == "" {
+			continue
+		}
+		ensurePersonalWorkspace(s, account.Username)
+	}
+	for owner, docs := range s.Documents {
+		ensurePersonalWorkspace(s, owner)
+		for slug, doc := range docs {
+			if doc.Owner == "" {
+				doc.Owner = owner
+			}
+			if doc.WorkspaceID == "" {
+				doc.WorkspaceID = personalWorkspaceID(owner)
+			}
+			if doc.Kind == "" {
+				if doc.Draft.Theme != "" {
+					doc.Kind = "blog"
+				} else {
+					doc.Kind = "document"
+				}
+			}
+			docs[slug] = doc
+		}
+	}
+}
+
+func personalWorkspaceID(user string) string { return "personal-" + user }
+
+func ensurePersonalWorkspace(s *State, user string) {
+	id := personalWorkspaceID(user)
+	w, ok := s.Workspaces[id]
+	if !ok {
+		w = Workspace{ID: id, Name: user + " 的个人工作区", Owner: user, Personal: true, Members: map[string]string{}, CreatedAt: time.Now().UTC()}
+	}
+	if w.Members == nil {
+		w.Members = map[string]string{}
+	}
+	w.Members[user] = "owner"
+	s.Workspaces[id] = w
 }
 
 func accountQuotaBytes() int64 {
 	return int64(envInt("DIANHUI_ACCOUNT_QUOTA_MIB", 250)) << 20
 }
 
-func accountUsage(a *App, ctx context.Context, username string, docs map[string]Document) (int64, error) {
+func accountUsage(a *App, ctx context.Context, username string, docs map[string]Document, histories ...map[string][]HistoryRevision) (int64, error) {
 	var used int64
 	repoRoot := filepath.Join(a.Root, "git", username)
 	if n, err := directorySize(repoRoot); err != nil {
@@ -130,6 +183,18 @@ func accountUsage(a *App, ctx context.Context, username string, docs map[string]
 				return 0, err
 			}
 			used += n
+		}
+	}
+	if len(histories) > 0 {
+		prefix := username + "/"
+		for key, revisions := range histories[0] {
+			if strings.HasPrefix(key, prefix) {
+				b, err := json.Marshal(revisions)
+				if err != nil {
+					return 0, err
+				}
+				used += int64(len(b))
+			}
 		}
 	}
 	return used, nil
@@ -174,8 +239,8 @@ func checkDraftQuota(d Draft) error {
 	return nil
 }
 
-func checkAccountDraftQuota(a *App, ctx context.Context, username string, docs map[string]Document, old, next Draft) error {
-	used, err := accountUsage(a, ctx, username, docs)
+func checkAccountDraftQuota(a *App, ctx context.Context, username string, docs map[string]Document, old, next Draft, histories ...map[string][]HistoryRevision) error {
+	used, err := accountUsage(a, ctx, username, docs, histories...)
 	if err != nil {
 		return err
 	}
@@ -252,3 +317,4 @@ func publicationAllowed(s *State, username string) error {
 	}
 	return nil
 }
+
