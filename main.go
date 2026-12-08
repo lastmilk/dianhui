@@ -64,9 +64,11 @@ type HistoryRevision struct {
 	CreatedAt                   time.Time
 }
 type Account struct {
-	Username, Salt, Password string
-	PublicRegistration       bool
-	OnboardingCompleted      bool
+	Username, Salt, Password         string
+	MembershipTier, MembershipPlanID string
+	MembershipUntil                  time.Time
+	PublicRegistration               bool
+	OnboardingCompleted              bool
 }
 type Invite struct {
 	Email   string
@@ -94,6 +96,9 @@ type State struct {
 	ProjectRoles     map[string]map[string]string
 	Histories        map[string][]HistoryRevision
 	Databases        map[string]map[string]UserDatabase
+	MembershipPlans  []MembershipPlan
+	PaymentOrders    map[string]MembershipOrder
+	WeChat           WeChatConfig
 	Queue            []Job
 	Running          *Job
 }
@@ -218,20 +223,11 @@ func (a *App) login(w http.ResponseWriter, r *http.Request, register bool) error
 	err := a.update(r.Context(), func(s *State) error {
 		user := s.Accounts[in.Email]
 		if register {
-			inviteCode := strings.TrimSpace(in.Invite)
-			if inviteCode != "" {
-				key := digest(inviteCode)
-				i := s.Invites[key]
-				if i.Email != in.Email || time.Now().After(i.Expires) {
-					return bad(403, "邀请无效或已过期")
-				}
-				delete(s.Invites, key)
-			}
 			if user.Username != "" || s.Documents[in.Username] != nil {
 				return bad(409, "邮箱或用户名已使用")
 			}
 			salt := token()
-			user = Account{Username: in.Username, Salt: salt, Password: password(in.Password, salt), PublicRegistration: inviteCode == ""}
+			user = Account{Username: in.Username, Salt: salt, Password: password(in.Password, salt), PublicRegistration: true, MembershipTier: "free"}
 			s.Accounts[in.Email] = user
 			s.Documents[user.Username] = map[string]Document{}
 			addNotice(s, user.Username, "git_security", "Git 源码访问默认兼容邮箱前缀与账户密码，并拥有完整权限。请尽快在个人中心创建专用 Git 账户并按项目配置权限。")
@@ -268,6 +264,9 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) error {
 		return bad(403, "请求来源无效")
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/api/")
+	if r.Method == "POST" && path == "wechat/notify" {
+		return a.wechatNotify(w, r)
+	}
 	if r.Method == "POST" && (path == "login" || path == "register") {
 		return a.login(w, r, path == "register")
 	}
@@ -311,6 +310,12 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		if handled, err := a.databaseAPI(w, r, s, sess.User, path, &out); handled {
+			return err
+		}
+		if handled, err := a.adminAPI(w, r, s, sess.User, path, &out); handled {
+			return err
+		}
+		if handled, err := a.membershipAPI(w, r, s, sess.User, path, &out); handled {
 			return err
 		}
 		if handled, err := a.historyAPI(w, r, s, sess.User, path, &out); handled {
@@ -661,6 +666,17 @@ func (a *App) document(w http.ResponseWriter, r *http.Request, s *State, user st
 func (s *State) siteLimit(username string) int {
 	for _, account := range s.Accounts {
 		if account.Username == username && account.PublicRegistration {
+			if account.MembershipTier != "" && account.MembershipTier != "free" && account.MembershipTier != "legacy" {
+				if !account.MembershipUntil.IsZero() && !time.Now().Before(account.MembershipUntil) {
+					return 3
+				}
+				for _, plan := range s.MembershipPlans {
+					if plan.ID == account.MembershipPlanID {
+						return plan.SiteLimit
+					}
+				}
+				return 3
+			}
 			return 3
 		}
 	}
@@ -749,6 +765,15 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if r.URL.Path == "/app" {
 			http.Redirect(w, r, "/app/", http.StatusPermanentRedirect)
+			return
+		}
+		if r.URL.Path == "/admin" {
+			http.Redirect(w, r, "/admin/", http.StatusPermanentRedirect)
+			return
+		}
+		if r.URL.Path == "/admin/" {
+			w.Header().Set("Cache-Control", "no-cache")
+			http.ServeFile(w, r, filepath.Join(env("DIANHUI_SITE", "site/dist"), "index.html"))
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/app/") {
