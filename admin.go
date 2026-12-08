@@ -297,7 +297,11 @@ func (a *App) membershipAPI(w http.ResponseWriter, r *http.Request, s *State, us
 		}
 		tier := account.MembershipTier
 		if tier == "" {
-			tier = "legacy"
+			if account.PublicRegistration {
+				tier = "free"
+			} else {
+				tier = "legacy"
+			}
 		}
 		var until any
 		if !account.MembershipUntil.IsZero() {
