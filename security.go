@@ -69,6 +69,12 @@ func normalizeState(s *State) {
 	if s.Databases == nil {
 		s.Databases = map[string]map[string]UserDatabase{}
 	}
+	if s.PaymentOrders == nil {
+		s.PaymentOrders = map[string]MembershipOrder{}
+	}
+	if s.MembershipPlans == nil {
+		s.MembershipPlans = []MembershipPlan{}
+	}
 	if s.Accounts == nil {
 		s.Accounts = map[string]Account{}
 	}
