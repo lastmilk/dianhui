@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>中国协同办公与协作创作工具市场规模(亿元)</title>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5.4.3/dist/echarts.min.js"></script>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif; background: #fafafa; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
+.panel { background: #fff; border: 1px solid #e5e5e5; border-radius: 4px; padding: 24px; width: 100%; max-width: 960px; }
+.chart { width: 100%; height: 480px; }
+@media (max-width: 768px) { .chart { height: 360px; } }
+</style>
+</head>
+<body>
+<div class="panel">
+  <div id="chart" class="chart"></div>
+</div>
+<script>
+var chart = echarts.init(document.getElementById('chart'));
+var option = {"title": {"text": "中国协同办公与协作创作工具市场规模(亿元)", "left": "center", "textStyle": {"fontSize": 15, "fontWeight": 600}}, "tooltip": {"trigger": "axis"}, "legend": {"top": 30, "data": ["协同办公市场(亿元)", "协作创作工具(亿元)", "协同办公平台(亿元)"]}, "grid": {"top": 70, "bottom": 50, "left": 60, "right": 30}, "xAxis": {"type": "category", "data": ["2023", "2024", "2025", "2026"], "boundaryGap": false}, "yAxis": {"type": "value", "splitLine": {"lineStyle": {"type": "dashed"}}}, "series": [{"name": "协同办公市场(亿元)", "type": "line", "data": [330, null, 414.8, null], "smooth": true, "symbolSize": 4}, {"name": "协作创作工具(亿元)", "type": "line", "data": [null, 103.5, 128.6, null], "smooth": true, "symbolSize": 4}, {"name": "协同办公平台(亿元)", "type": "line", "data": [null, null, 139, 163], "smooth": true, "symbolSize": 4}]};
+chart.setOption(option);
+window.addEventListener('resize', function() { chart.resize(); });
+</script>
+</body>
+</html>
