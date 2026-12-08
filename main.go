@@ -666,7 +666,13 @@ func (a *App) document(w http.ResponseWriter, r *http.Request, s *State, user st
 func (s *State) siteLimit(username string) int {
 	for _, account := range s.Accounts {
 		if account.Username == username {
-			if account.MembershipTier == "" || account.MembershipTier == "free" {
+			if account.MembershipTier == "" {
+				if account.PublicRegistration {
+					return 3
+				}
+				return 0 // retain the legacy allowance for invited accounts
+			}
+			if account.MembershipTier == "free" {
 				return 3
 			}
 			if account.MembershipTier == "legacy" {
