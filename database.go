@@ -126,11 +126,18 @@ func validateRow(fields []DBField, values map[string]string, rows []DBRecord, ex
 					return bad(400, "选项值无效："+f.Name)
 				}
 			case "date":
-				if _,e:=time.Parse("2006-01-02",v); e!=nil { return bad(400,"日期格式请使用 YYYY-MM-DD："+f.Name) }
+				if _, e := time.Parse("2006-01-02", v); e != nil {
+					return bad(400, "日期格式请使用 YYYY-MM-DD："+f.Name)
+				}
 			case "email":
-				if email(v)=="" { return bad(400,"邮箱格式无效："+f.Name) }
+				if email(v) == "" {
+					return bad(400, "邮箱格式无效："+f.Name)
+				}
 			case "url":
-				u,e:=url.ParseRequestURI(v); if e!=nil || (u.Scheme!="http"&&u.Scheme!="https") || u.Host=="" { return bad(400,"网址格式无效："+f.Name) }
+				u, e := url.ParseRequestURI(v)
+				if e != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+					return bad(400, "网址格式无效："+f.Name)
+				}
 			}
 		}
 		if f.Unique && v != "" {
