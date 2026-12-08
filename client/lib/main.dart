@@ -262,7 +262,6 @@ class _WorkspaceState extends State<Workspace> {
   final email = TextEditingController();
   final password = TextEditingController();
   final username = TextEditingController();
-  final invite = TextEditingController();
   String? user;
   String? error;
   bool busy = true;
@@ -281,7 +280,7 @@ class _WorkspaceState extends State<Workspace> {
 
   @override
   void dispose() {
-    for (final controller in [email, password, username, invite]) {
+    for (final controller in [email, password, username]) {
       controller.dispose();
     }
     super.dispose();
@@ -338,11 +337,9 @@ class _WorkspaceState extends State<Workspace> {
         'Password': password.text,
         'Mobile': !kIsWeb,
         if (registering) 'Username': username.text,
-        if (registering) 'Invite': invite.text,
       }) as Json;
       await api.setToken(result['Token'] as String?);
       password.clear();
-      invite.clear();
       user = result['Username'] as String;
       await refresh();
     });
