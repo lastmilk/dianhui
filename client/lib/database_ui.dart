@@ -175,6 +175,8 @@ class _DatabaseDetailState extends State<DatabaseDetail> {
                               label: const Text('添加字段'),
                               onPressed: () {
                                 final n = TextEditingController();
+                                final opts = TextEditingController();
+                                final defaultValue = TextEditingController();
                                 var type = 'text';
                                 var required = false;
                                 var unique = false;
@@ -185,6 +187,8 @@ class _DatabaseDetailState extends State<DatabaseDetail> {
                                             content: Column(mainAxisSize: MainAxisSize.min, children: [
                                               TextField(controller: n, decoration: const InputDecoration(labelText: '字段名称')),
                                               DropdownButtonFormField<String>(initialValue: type, decoration: const InputDecoration(labelText: '字段类型'), items: const [DropdownMenuItem(value:'text',child:Text('文本')),DropdownMenuItem(value:'number',child:Text('数字')),DropdownMenuItem(value:'date',child:Text('日期')),DropdownMenuItem(value:'boolean',child:Text('是/否')),DropdownMenuItem(value:'email',child:Text('邮箱')),DropdownMenuItem(value:'url',child:Text('网址')),DropdownMenuItem(value:'choice',child:Text('单选'))], onChanged:(v)=>setField(()=>type=v??'text')),
+                                              if(type=='choice') TextField(controller:opts,decoration:const InputDecoration(labelText:'选项（逗号分隔）')),
+                                              TextField(controller:defaultValue,decoration:const InputDecoration(labelText:'默认值')),
                                               SwitchListTile(value: required, title: const Text('必填'), onChanged:(v)=>setField(()=>required=v)),
                                               SwitchListTile(value: unique, title: const Text('值唯一'), onChanged:(v)=>setField(()=>unique=v)),
                                             ]),
@@ -201,7 +205,8 @@ class _DatabaseDetailState extends State<DatabaseDetail> {
                                                             'Type': type,
                                                             'Required': required,
                                                             'Unique': unique,
-                                                            'Options': []
+                                                            'Options': type=='choice'?opts.text.split(',').map((v)=>v.trim()).where((v)=>v.isNotEmpty).toList():[],
+                                                            'DefaultValue': defaultValue.text,
                                                           }));
                                                     Navigator.pop(cc);
                                                   },
@@ -274,6 +279,28 @@ class _DatabaseDetailState extends State<DatabaseDetail> {
                     ])));
   }
 
+  Future<void> designTable(Json table) async {
+    final name = TextEditingController(text: table['Name'] as String? ?? '');
+    final fields = (table['Fields'] as List).map((x) => Map<String,dynamic>.from(x as Map)).toList();
+    await showDialog<void>(context: context, builder: (dialogContext) => StatefulBuilder(builder: (context, setDesigner) => AlertDialog(
+      title: const Text('表设计器'),
+      content: SizedBox(width: 760, child: Column(mainAxisSize: MainAxisSize.min, children: [
+        TextField(controller: name, decoration: const InputDecoration(labelText: '表名称')),
+        const SizedBox(height: 12),
+        SizedBox(height: 420, child: ListView(children: [
+          for (var i=0;i<fields.length;i++) Card(child: Padding(padding: const EdgeInsets.all(10), child: Column(children: [
+            Row(children: [Expanded(child: TextField(controller: TextEditingController(text: fields[i]['Name']), decoration: const InputDecoration(labelText: '字段名称'), onChanged: (v)=>fields[i]['Name']=v)), const SizedBox(width: 12), Expanded(child: DropdownButtonFormField<String>(initialValue: fields[i]['Type'] as String? ?? 'text', decoration: const InputDecoration(labelText: '字段类型'), items: const [DropdownMenuItem(value:'text',child:Text('文本')),DropdownMenuItem(value:'number',child:Text('数字')),DropdownMenuItem(value:'date',child:Text('日期')),DropdownMenuItem(value:'boolean',child:Text('是/否')),DropdownMenuItem(value:'email',child:Text('邮箱')),DropdownMenuItem(value:'url',child:Text('网址')),DropdownMenuItem(value:'choice',child:Text('单选'))], onChanged:(v)=>setDesigner(()=>fields[i]['Type']=v??'text'))), IconButton(tooltip:'删除字段',onPressed:()=>setDesigner(()=>fields.removeAt(i)),icon:const Icon(Icons.delete_outline))]),
+            TextField(decoration: const InputDecoration(labelText:'默认值'),controller: TextEditingController(text:fields[i]['DefaultValue'] as String? ?? ''),onChanged:(v)=>fields[i]['DefaultValue']=v),
+            if(fields[i]['Type']=='choice') TextField(decoration:const InputDecoration(labelText:'选项（逗号分隔）'),controller:TextEditingController(text:(fields[i]['Options'] as List? ?? []).join(',')),onChanged:(v)=>fields[i]['Options']=v.split(',').map((s)=>s.trim()).where((s)=>s.isNotEmpty).toList()),
+            Wrap(children:[SizedBox(width:180,child:SwitchListTile(dense:true,title:const Text('必填'),value:fields[i]['Required']==true,onChanged:(v)=>setDesigner(()=>fields[i]['Required']=v))),SizedBox(width:180,child:SwitchListTile(dense:true,title:const Text('唯一值'),value:fields[i]['Unique']==true,onChanged:(v)=>setDesigner(()=>fields[i]['Unique']=v)))])
+          ]))),
+          OutlinedButton.icon(onPressed:()=>setDesigner(()=>fields.add({'ID':'','Name':'新字段${fields.length+1}','Type':'text','Required':false,'Unique':false,'DefaultValue':'','Options':[]})),icon:const Icon(Icons.add),label:const Text('添加字段'))
+        ]))
+      ])),
+      actions:[TextButton(onPressed:()=>Navigator.pop(dialogContext),child:const Text('取消')),FilledButton(onPressed:()async{try{await widget.api.call('PUT','databases/${db['ID']}/tables/${table['ID']}',{'Name':name.text,'Fields':fields});if(dialogContext.mounted)Navigator.pop(dialogContext);await load();}catch(e){setState(()=>error=errorText(e));}},child:const Text('保存表设计'))]
+    )));
+  }
+
   @override
   Widget build(BuildContext context) => Scaffold(
       appBar: AppBar(title: Text(db['Name'] ?? '数据库'), actions: [
@@ -300,7 +327,7 @@ class _DatabaseDetailState extends State<DatabaseDetail> {
                   title: Text(t['Name']),
                   subtitle: Text(
                       '${(t['Fields'] as List).length} 个字段 · ${t['RowCount'] ?? (t['Rows'] as List).length} 条记录'),
-                  trailing: const Icon(Icons.chevron_right),
+                  trailing: SizedBox(width:100,child:Row(children:[IconButton(tooltip:'设计表结构',onPressed:()=>designTable(t),icon:const Icon(Icons.design_services_outlined)),const Icon(Icons.chevron_right)])),
                   onTap: () => Navigator.push(
                       context,
                       MaterialPageRoute(
@@ -355,11 +382,25 @@ class _DatabaseTableViewState extends State<DatabaseTableView> {
                         child:
                             Column(mainAxisSize: MainAxisSize.min, children: [
                       for (final f in fields)
-                        TextField(
+                        if (f['Type'] == 'boolean')
+                          SwitchListTile(
+                            value: ['true', '是'].contains(ctrls[f['ID']]!.text),
+                            title: Text('${f['Name']}${f['Required'] == true ? ' *' : ''}'),
+                            onChanged: (v) => ctrls[f['ID']]!.text = v ? 'true' : 'false',
+                          )
+                        else if (f['Type'] == 'choice')
+                          DropdownButtonFormField<String>(
+                            initialValue: ((f['Options'] as List? ?? []).cast<String>()).contains(ctrls[f['ID']]!.text) ? ctrls[f['ID']]!.text : null,
+                            decoration: InputDecoration(labelText: '${f['Name']}${f['Required'] == true ? ' *' : ''}'),
+                            items: [for(final v in (f['Options'] as List? ?? []).cast<String>()) DropdownMenuItem(value:v,child:Text(v))],
+                            onChanged: (v) => ctrls[f['ID']]!.text = v ?? '',
+                          )
+                        else
+                          TextField(
                             controller: ctrls[f['ID']],
-                            decoration: InputDecoration(
-                                labelText:
-                                    '${f['Name']}${f['Required'] == true ? ' *' : ''}'))
+                            keyboardType: f['Type'] == 'number' ? const TextInputType.numberWithOptions(decimal:true) : f['Type'] == 'email' ? TextInputType.emailAddress : f['Type'] == 'url' ? TextInputType.url : f['Type'] == 'date' ? TextInputType.datetime : TextInputType.text,
+                            decoration: InputDecoration(labelText: '${f['Name']}${f['Required'] == true ? ' *' : ''}', hintText:f['Type']=='date'?'YYYY-MM-DD':null),
+                          )
                     ]))),
                 actions: [
                   TextButton(
