@@ -508,6 +508,7 @@ class _PersonalCenterState extends State<PersonalCenter> {
   Json me = {};
   Json git = {};
   Json mcp = {};
+  Json membership = {};
   List<Json> documents = [];
   List<Json> notices = [];
   final scopes = <String, bool>{};
@@ -530,6 +531,7 @@ class _PersonalCenterState extends State<PersonalCenter> {
       me = await widget.api.call('GET', 'me') as Json;
       git = await widget.api.call('GET', 'git/credentials') as Json;
       mcp = await widget.api.call('GET', 'mcp/token') as Json;
+      membership = await widget.api.call('GET', 'membership') as Json;
       documents =
           (await widget.api.call('GET', 'documents') as List).cast<Json>();
       notices = ((await widget.api.call('GET', 'notices') as List?) ?? [])
@@ -772,19 +774,75 @@ class _PersonalCenterState extends State<PersonalCenter> {
                     subtitle: const Text('账户与安全设置')),
                 Expanded(
                     child: DefaultTabController(
-                        length: 3,
+                        length: 4,
                         child: Column(children: [
                           const TabBar(tabs: [
+                            Tab(text: '会员中心'),
                             Tab(text: '通知与配额'),
                             Tab(text: 'Git 源码'),
                             Tab(text: 'MCP / AI')
                           ]),
                           Expanded(
-                              child: TabBarView(
-                                  children: [noticesTab(), gitTab(), mcpTab()]))
+                              child: TabBarView(children: [
+                            membershipTab(),
+                            noticesTab(),
+                            gitTab(),
+                            mcpTab()
+                          ]))
                         ]))),
               ]),
       );
+
+  Widget membershipTab() =>
+      ListView(padding: const EdgeInsets.all(16), children: [
+        Card(
+            child: ListTile(
+                leading: const Icon(Icons.workspace_premium_outlined),
+                title: Text('当前档位：${membership['Tier'] ?? 'free'}'),
+                subtitle: Text(membership['Until'] == null
+                    ? '免费会员默认可部署 3 个站点。会员权益方案正在审阅，档位会在获批后上线。'
+                    : '有效期至 ${membership['Until']}'))),
+        for (final plan in (membership['Plans'] as List? ?? []).cast<Json>())
+          Card(
+              child: ListTile(
+                  title: Text(plan['Name']),
+                  subtitle: Text(
+                      '¥${((plan['PriceFen'] as int) / 100).toStringAsFixed(2)} · ${plan['DurationDays']} 天'),
+                  trailing: FilledButton(
+                      onPressed: () async {
+                        try {
+                          final order = await widget.api.call(
+                              'POST',
+                              'membership/orders',
+                              {'PlanID': plan['ID']}) as Json;
+                          if (!context.mounted) return;
+                          await showDialog<void>(
+                              context: context,
+                              builder: (c) => AlertDialog(
+                                      title: const Text('微信支付订单已创建'),
+                                      content: SelectableText(
+                                          '订单号：${order['OutTradeNo']}\n支付链接：${order['H5URL']}\n\n请复制链接到手机浏览器完成微信 H5 支付。'),
+                                      actions: [
+                                        TextButton(
+                                            onPressed: () {
+                                              Clipboard.setData(ClipboardData(
+                                                  text: order['H5URL']));
+                                              Navigator.pop(c);
+                                            },
+                                            child: const Text('复制支付链接')),
+                                        TextButton(
+                                            onPressed: () => Navigator.pop(c),
+                                            child: const Text('关闭'))
+                                      ]));
+                        } catch (e) {
+                          setState(() => error = errorText(e));
+                        }
+                      },
+                      child: const Text('购买')))),
+        if ((membership['Plans'] as List? ?? []).isEmpty)
+          const Padding(
+              padding: EdgeInsets.all(20), child: Text('暂无开放购买的会员档位。'))
+      ]);
 }
 
 Widget siteStatus(String status) => td.TTag(
