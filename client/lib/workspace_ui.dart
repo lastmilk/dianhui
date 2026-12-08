@@ -1020,13 +1020,10 @@ class WorkspaceView extends StatelessWidget {
                                     LabeledInput(
                                         label: '用户名',
                                         controller: state.username),
-                                    LabeledInput(
-                                        label: '邀请码（选填）',
-                                        controller: state.invite),
                                     const Padding(
                                       padding: EdgeInsets.only(bottom: 16),
                                       child: Text(
-                                          '直接注册可同时部署 3 个站点。持邀请码注册可部署不限数量的站点。'),
+                                          '注册即开通免费会员，可部署 3 个站点。会员档位与权益方案将在审阅后开放。'),
                                     ),
                                   ],
                                   td.TButton(
