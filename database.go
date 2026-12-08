@@ -3,11 +3,13 @@ package main
 import (
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -69,11 +71,30 @@ func dbFieldType(t string) bool {
 	}
 	return false
 }
+func decodeCSVImport(w http.ResponseWriter, r *http.Request, in *struct{ CSV string }) error {
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
+	d.DisallowUnknownFields()
+	if e := d.Decode(in); e != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(e, &tooLarge) {
+			return bad(413, "CSV 文件不能超过 4 MiB")
+		}
+		return bad(400, "CSV 请求格式无效")
+	}
+	if d.Decode(new(any)) != io.EOF {
+		return bad(400, "CSV 请求格式无效")
+	}
+	if len(in.CSV) > 4<<20 {
+		return bad(413, "CSV 文件不能超过 4 MiB")
+	}
+	return nil
+}
 func cleanFields(fields []DBField) error {
 	if len(fields) == 0 || len(fields) > 100 {
 		return bad(400, "每张表需要 1 至 100 个字段")
 	}
 	seen := map[string]bool{}
+	names := map[string]bool{}
 	for i := range fields {
 		f := &fields[i]
 		f.Name = strings.TrimSpace(f.Name)
@@ -87,6 +108,10 @@ func cleanFields(fields []DBField) error {
 			return bad(400, "字段标识重复")
 		}
 		seen[f.ID] = true
+		if names[strings.ToLower(f.Name)] {
+			return bad(400, "字段名称不能重复")
+		}
+		names[strings.ToLower(f.Name)] = true
 		if f.Type == "choice" && len(f.Options) == 0 {
 			return bad(400, "单选字段至少需要一个选项")
 		}
@@ -316,9 +341,54 @@ func (a *App) databaseAPI(w http.ResponseWriter, r *http.Request, s *State, acto
 	if len(parts) == 4 {
 		switch r.Method {
 		case "GET":
-			if len(t.Rows) > 500 {
-				t.Rows = t.Rows[:500]
+			q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+			all := make([]DBRecord, 0, len(t.Rows))
+			for _, row := range t.Rows {
+				match := q == ""
+				for _, v := range row.Values {
+					if strings.Contains(strings.ToLower(v), q) {
+						match = true
+					}
+				}
+				if match {
+					all = append(all, row)
+				}
 			}
+			sortID := r.URL.Query().Get("sort")
+			desc := r.URL.Query().Get("desc") == "true"
+			if sortID != "" {
+				sort.SliceStable(all, func(i, j int) bool {
+					a, b := all[i].Values[sortID], all[j].Values[sortID]
+					less := strings.ToLower(a) < strings.ToLower(b)
+					if _, e := strconv.ParseFloat(a, 64); e == nil {
+						if nb, e := strconv.ParseFloat(b, 64); e == nil {
+							na, _ := strconv.ParseFloat(a, 64)
+							less = na < nb
+						}
+					}
+					if desc {
+						return !less && a != b
+					}
+					return less
+				})
+			}
+			offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+			if offset < 0 {
+				offset = 0
+			}
+			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+			if limit < 1 || limit > 200 {
+				limit = 100
+			}
+			t.RowCount = len(all)
+			end := offset + limit
+			if offset > len(all) {
+				offset = len(all)
+			}
+			if end > len(all) {
+				end = len(all)
+			}
+			t.Rows = all[offset:end]
 			*out = t
 			return true, nil
 		case "PUT":
@@ -339,6 +409,18 @@ func (a *App) databaseAPI(w http.ResponseWriter, r *http.Request, s *State, acto
 			for _, row := range t.Rows {
 				if e := validateRow(in.Fields, row.Values, nil, row.ID); e != nil {
 					return true, bad(409, "字段调整后已有记录不符合新结构："+e.Error())
+				}
+			}
+			for _, f := range in.Fields {
+				if f.Unique {
+					seen := map[string]bool{}
+					for _, row := range t.Rows {
+						v := row.Values[f.ID]
+						if v != "" && seen[v] {
+							return true, bad(409, "字段调整后现存数据违反唯一约束："+f.Name)
+						}
+						seen[v] = true
+					}
 				}
 			}
 			t.Name = in.Name
@@ -369,11 +451,8 @@ func (a *App) databaseAPI(w http.ResponseWriter, r *http.Request, s *State, acto
 			return true, bad(403, "没有编辑权限")
 		}
 		var in struct{ CSV string }
-		if e := decode(w, r, &in); e != nil {
+		if e := decodeCSVImport(w, r, &in); e != nil {
 			return true, e
-		}
-		if len(in.CSV) > 4<<20 {
-			return true, bad(413, "CSV 文件不能超过 4 MiB")
 		}
 		cr := csv.NewReader(strings.NewReader(strings.TrimPrefix(in.CSV, "\ufeff")))
 		cr.FieldsPerRecord = -1
