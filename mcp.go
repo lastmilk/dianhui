@@ -28,7 +28,7 @@ func (a *App) mcp(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method Not Allowed", 405)
 		return
 	}
-	if origin := r.Header.Get("Origin"); origin != "" && origin != "https://"+env("DIANHUI_APP_HOST", "dianhui.linjade.com") {
+	if origin := r.Header.Get("Origin"); origin != "" && origin != "https://"+env("DIANHUI_APP_HOST", "dianhui.linjade.com") && origin != "https://"+r.Host {
 		http.Error(w, "Forbidden", 403)
 		return
 	}
@@ -57,6 +57,7 @@ func (a *App) mcp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var username string
+	blocked := false
 	err = a.view(r.Context(), func(s *State) error {
 		for user, c := range s.MCPCredentials {
 			if c.Hash != "" && gitPasswordMatches(tokenValue, GitCredential{Salt: c.Salt, Hash: c.Hash}) {
@@ -64,10 +65,17 @@ func (a *App) mcp(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+		if username != "" {
+			blocked, _ = accountRestriction(s, username, "mcp/token")
+		}
 		return nil
 	})
 	if err != nil || username == "" {
 		http.Error(w, "Invalid bearer token", 401)
+		return
+	}
+	if blocked {
+		http.Error(w, "MCP access is disabled for this account", 403)
 		return
 	}
 	if strings.HasPrefix(req.Method, "notifications/") {
@@ -162,7 +170,7 @@ func (a *App) callMCPTool(r *http.Request, user, name string, args map[string]an
 			d := Document{ID: token(), Slug: slug, Owner: owner, WorkspaceID: workspaceID, Kind: kind, Version: 1, Status: "draft", Draft: Draft{Title: title, Description: description, Color: "#3454d1", Pages: []Page{{Slug: "index", Title: "首页", Blocks: []Block{}}}}}
 			docs[slug] = d
 			recordHistory(s, owner, slug, user, "create", "项目初始版本", d.Version, d.Draft)
-			if err := checkAccountDraftQuota(a, r.Context(), owner, docs, Draft{}, d.Draft, s.Histories); err != nil {
+			if err := checkAccountDraftQuota(a, r.Context(), owner, docs, Draft{}, d.Draft, s.accountQuotaBytes(owner), s.Histories, s.Databases); err != nil {
 				return err
 			}
 			answer = "已创建草稿项目：" + slug
@@ -214,7 +222,7 @@ func (a *App) callMCPTool(r *http.Request, user, name string, args map[string]an
 				return err
 			}
 			recordHistory(s, owner, slug, user, "mcp", "MCP 内容更新", d.Version, oldDraft)
-			if err := checkAccountDraftQuota(a, r.Context(), owner, docs, oldDraft, d.Draft, s.Histories); err != nil {
+			if err := checkAccountDraftQuota(a, r.Context(), owner, docs, oldDraft, d.Draft, s.accountQuotaBytes(owner), s.Histories, s.Databases); err != nil {
 				return err
 			}
 			d.Version++

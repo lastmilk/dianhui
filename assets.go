@@ -34,6 +34,9 @@ func docAssets(a *App, w http.ResponseWriter, r *http.Request, key, owner, slug 
 			return bad(401, "请登录")
 		}
 		actor = session.User
+		if blocked, reason := accountRestriction(s, actor, "documents/assets"); blocked {
+			return bad(403, reason)
+		}
 		if owner == "" {
 			owner = actor
 		}
@@ -102,14 +105,22 @@ func docAssets(a *App, w http.ResponseWriter, r *http.Request, key, owner, slug 
 	}
 	var docs map[string]Document
 	var histories map[string][]HistoryRevision
-	if err = a.view(r.Context(), func(s *State) error { docs = s.Documents[owner]; histories = s.Histories; return nil }); err != nil {
+	var databases map[string]map[string]UserDatabase
+	var quota int64
+	if err = a.view(r.Context(), func(s *State) error {
+		docs = s.Documents[owner]
+		histories = s.Histories
+		databases = s.Databases
+		quota = s.accountQuotaBytes(owner)
+		return nil
+	}); err != nil {
 		return err
 	}
-	accountBytes, err := accountUsage(a, r.Context(), owner, docs, histories)
+	accountBytes, err := accountUsage(a, r.Context(), owner, docs, histories, databases)
 	if err != nil {
 		return err
 	}
-	if accountBytes+int64(clean.Len()) > accountQuotaBytes() {
+	if accountBytes+int64(clean.Len()) > quota {
 		return bad(413, "账户存储空间已达上限，请删除不再使用的站点或文件")
 	}
 	var used int64
@@ -190,4 +201,3 @@ func (a *App) stageAssets(j Job, site string) error {
 	}
 	return nil
 }
-

@@ -509,6 +509,7 @@ class _PersonalCenterState extends State<PersonalCenter> {
   Json git = {};
   Json mcp = {};
   Json membership = {};
+  List<Json> customDomains = [];
   List<Json> documents = [];
   List<Json> notices = [];
   final scopes = <String, bool>{};
@@ -532,6 +533,13 @@ class _PersonalCenterState extends State<PersonalCenter> {
       git = await widget.api.call('GET', 'git/credentials') as Json;
       mcp = await widget.api.call('GET', 'mcp/token') as Json;
       membership = await widget.api.call('GET', 'membership') as Json;
+      try {
+        customDomains =
+            ((await widget.api.call('GET', 'custom-domains') as List?) ?? [])
+                .cast<Json>();
+      } catch (_) {
+        customDomains = [];
+      }
       documents =
           (await widget.api.call('GET', 'documents') as List).cast<Json>();
       notices = ((await widget.api.call('GET', 'notices') as List?) ?? [])
@@ -627,6 +635,97 @@ class _PersonalCenterState extends State<PersonalCenter> {
     }
     if (mounted) setState(() => busy = false);
   }
+
+  Future<void> addCustomDomain() async {
+    final domain = TextEditingController();
+    final eligible = documents
+        .where((d) => d['Kind'] == 'blog' || d['Kind'] == 'document')
+        .toList();
+    if (eligible.isEmpty) {
+      setState(() => error = '先创建并保存一个博客或文档站，再绑定域名。');
+      return;
+    }
+    var selected = eligible.first['Slug'] as String;
+    final result = await showDialog<bool>(
+        context: context,
+        builder: (c) => StatefulBuilder(
+            builder: (c, setD) => AlertDialog(
+                    title: const Text('绑定自定义域名（CNAME）'),
+                    content: Column(mainAxisSize: MainAxisSize.min, children: [
+                      TextField(
+                          controller: domain,
+                          decoration: const InputDecoration(
+                              labelText: '域名', hintText: 'docs.example.com')),
+                      DropdownButtonFormField<String>(
+                          initialValue: selected,
+                          decoration: const InputDecoration(labelText: '绑定站点'),
+                          items: eligible
+                              .map((d) => DropdownMenuItem(
+                                  value: d['Slug'] as String,
+                                  child: Text(d['Draft']['Title'] as String)))
+                              .toList(),
+                          onChanged: (v) =>
+                              setD(() => selected = v ?? selected)),
+                      const Text('添加后按提示设置 CNAME，再点击验证。HTTPS 证书需由域名托管侧配置。')
+                    ]),
+                    actions: [
+                      TextButton(
+                          onPressed: () => Navigator.pop(c, false),
+                          child: const Text('取消')),
+                      FilledButton(
+                          onPressed: () => Navigator.pop(c, true),
+                          child: const Text('添加'))
+                    ])));
+    if (result != true) return;
+    try {
+      await widget.api.call('POST', 'custom-domains',
+          {'Domain': domain.text.trim(), 'Slug': selected});
+      await load();
+    } catch (e) {
+      setState(() => error = errorText(e));
+    }
+  }
+
+  Future<void> verifyCustomDomain(Json item) async {
+    try {
+      await widget.api.call('POST',
+          'custom-domains/${Uri.encodeComponent(item['Domain'] as String)}/verify');
+      await load();
+    } catch (e) {
+      setState(() => error = errorText(e));
+    }
+  }
+
+  Widget domainsTab() => ListView(padding: const EdgeInsets.all(20), children: [
+        const Text(
+            '自定义域名由专业版及团队版会员使用。添加后将目标解析到平台 CNAME，再进行 DNS 验证。域名 HTTPS 证书需在域名接入层配置。'),
+        const SizedBox(height: 12),
+        FilledButton.icon(
+            onPressed: addCustomDomain,
+            icon: const Icon(Icons.add),
+            label: const Text('添加自定义域名')),
+        for (final item in customDomains)
+          Card(
+              child: ListTile(
+                  title: Text(item['Domain'] as String),
+                  subtitle: Text(
+                      'CNAME → ${item['VerificationTarget']} · ${item['Status']} · 站点 ${item['Slug']}'),
+                  trailing: Wrap(spacing: 4, children: [
+                    if (item['Status'] != 'active')
+                      IconButton(
+                          tooltip: '验证 DNS',
+                          onPressed: () => verifyCustomDomain(item),
+                          icon: const Icon(Icons.verified_outlined)),
+                    IconButton(
+                        tooltip: '解绑',
+                        onPressed: () async {
+                          await widget.api.call('DELETE',
+                              'custom-domains/${Uri.encodeComponent(item['Domain'] as String)}');
+                          await load();
+                        },
+                        icon: const Icon(Icons.link_off_outlined))
+                  ])))
+      ]);
 
   Future<void> signSafetyPledge() async {
     final accepted = await showDialog<bool>(
@@ -774,20 +873,22 @@ class _PersonalCenterState extends State<PersonalCenter> {
                     subtitle: const Text('账户与安全设置')),
                 Expanded(
                     child: DefaultTabController(
-                        length: 4,
+                        length: 5,
                         child: Column(children: [
                           const TabBar(tabs: [
                             Tab(text: '会员中心'),
                             Tab(text: '通知与配额'),
                             Tab(text: 'Git 源码'),
-                            Tab(text: 'MCP / AI')
+                            Tab(text: 'MCP / AI'),
+                            Tab(text: '自定义域名')
                           ]),
                           Expanded(
                               child: TabBarView(children: [
                             membershipTab(),
                             noticesTab(),
                             gitTab(),
-                            mcpTab()
+                            mcpTab(),
+                            domainsTab()
                           ]))
                         ]))),
               ]),
@@ -800,7 +901,7 @@ class _PersonalCenterState extends State<PersonalCenter> {
                 leading: const Icon(Icons.workspace_premium_outlined),
                 title: Text('当前档位：${membership['Tier'] ?? 'free'}'),
                 subtitle: Text(membership['Until'] == null
-                    ? '免费会员默认可部署 3 个站点。会员权益方案正在审阅，档位会在获批后上线。'
+                    ? '免费账户可部署 3 个站点。专业版和团队版还包含自定义域名。'
                     : '有效期至 ${membership['Until']}'))),
         for (final plan in (membership['Plans'] as List? ?? []).cast<Json>())
           Card(
@@ -1243,4 +1344,3 @@ Widget errorMessage(BuildContext context, String message) => Padding(
       child: Text(message,
           style: TextStyle(color: Theme.of(context).colorScheme.error)),
     );
-

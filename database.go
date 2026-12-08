@@ -34,6 +34,8 @@ type DBTable struct {
 type DBField struct {
 	ID, Name, Type   string
 	Required, Unique bool
+	PrimaryKey       bool
+	Length           int
 	DefaultValue     string
 	Options          []string
 }
@@ -66,7 +68,7 @@ func dbMetadata(d UserDatabase) UserDatabase {
 }
 func dbFieldType(t string) bool {
 	switch t {
-	case "text", "number", "date", "boolean", "email", "url", "choice":
+	case "text", "longtext", "integer", "number", "currency", "date", "boolean", "email", "url", "choice", "autonumber":
 		return true
 	}
 	return false
@@ -89,12 +91,27 @@ func decodeCSVImport(w http.ResponseWriter, r *http.Request, in *struct{ CSV str
 	}
 	return nil
 }
+func databasePrimaryField() DBField {
+	return DBField{ID: dbToken(), Name: "ID", Type: "autonumber", Required: true, Unique: true, PrimaryKey: true}
+}
+func ensureDatabasePrimary(fields []DBField) []DBField {
+	if len(fields) == 0 {
+		return []DBField{databasePrimaryField()}
+	}
+	for _, f := range fields {
+		if f.PrimaryKey || f.Type == "autonumber" {
+			return fields
+		}
+	}
+	return append([]DBField{databasePrimaryField()}, fields...)
+}
 func cleanFields(fields []DBField) error {
-	if len(fields) == 0 || len(fields) > 100 {
+	if len(fields) > 100 {
 		return bad(400, "每张表需要 1 至 100 个字段")
 	}
 	seen := map[string]bool{}
 	names := map[string]bool{}
+	primary := 0
 	for i := range fields {
 		f := &fields[i]
 		f.Name = strings.TrimSpace(f.Name)
@@ -118,6 +135,39 @@ func cleanFields(fields []DBField) error {
 		if len(f.Options) > 100 {
 			return bad(400, "字段选项过多")
 		}
+		if f.Type == "autonumber" {
+			f.PrimaryKey = true
+			f.Required = true
+			f.Unique = true
+		}
+		if f.PrimaryKey {
+			primary++
+			f.Required = true
+			f.Unique = true
+		}
+		if f.Type == "text" {
+			if f.Length == 0 {
+				f.Length = 255
+			}
+			if f.Length < 1 || f.Length > 10000 {
+				return bad(400, "短文本长度需为 1 至 10000："+f.Name)
+			}
+		}
+		if f.Type == "autonumber" && f.ID == "" {
+			f.ID = dbToken()
+		}
+		if f.Type == "longtext" {
+			f.Length = 0
+		}
+	}
+	if primary != 1 {
+		return bad(400, "每张表必须且只能有一个主键")
+	}
+	for i := range fields {
+		if fields[i].PrimaryKey && fields[i].Type != "autonumber" {
+			fields[i].Required = true
+			fields[i].Unique = true
+		}
 	}
 	return nil
 }
@@ -130,11 +180,26 @@ func validateRow(fields []DBField, values map[string]string, rows []DBRecord, ex
 		if len(v) > 10000 {
 			return bad(400, "单元格内容不能超过 10000 个字符")
 		}
+		if f.Type == "text" && len([]rune(v)) > f.Length {
+			return bad(400, "字段长度超出限制："+f.Name)
+		}
 		if v != "" {
 			switch f.Type {
 			case "number":
 				if _, e := strconv.ParseFloat(v, 64); e != nil {
 					return bad(400, "数字格式无效："+f.Name)
+				}
+			case "integer":
+				if _, e := strconv.ParseInt(v, 10, 64); e != nil {
+					return bad(400, "整数格式无效："+f.Name)
+				}
+			case "currency":
+				if n, e := strconv.ParseFloat(v, 64); e != nil || n > 999999999999.99 || n < -999999999999.99 {
+					return bad(400, "货币金额无效："+f.Name)
+				}
+			case "autonumber":
+				if _, e := strconv.ParseUint(v, 10, 64); e != nil {
+					return bad(400, "自动编号无效："+f.Name)
 				}
 			case "boolean":
 				if v != "true" && v != "false" && v != "是" && v != "否" {
@@ -174,6 +239,20 @@ func validateRow(fields []DBField, values map[string]string, rows []DBRecord, ex
 		}
 	}
 	return nil
+}
+func nextAutoNumber(fields []DBField, rows []DBRecord, batch []DBRecord, field DBField) string {
+	max := uint64(0)
+	scan := func(items []DBRecord) {
+		for _, row := range items {
+			n, e := strconv.ParseUint(row.Values[field.ID], 10, 64)
+			if e == nil && n > max {
+				max = n
+			}
+		}
+	}
+	scan(rows)
+	scan(batch)
+	return strconv.FormatUint(max+1, 10)
 }
 func (a *App) databaseAPI(w http.ResponseWriter, r *http.Request, s *State, actor, path string, out *any) (bool, error) {
 	if path != "databases" && !strings.HasPrefix(path, "databases/") {
@@ -309,6 +388,7 @@ func (a *App) databaseAPI(w http.ResponseWriter, r *http.Request, s *State, acto
 		if in.Name == "" || len(in.Name) > 100 {
 			return true, bad(400, "表名称无效")
 		}
+		in.Fields = ensureDatabasePrimary(in.Fields)
 		if e := cleanFields(in.Fields); e != nil {
 			return true, e
 		}
@@ -321,9 +401,6 @@ func (a *App) databaseAPI(w http.ResponseWriter, r *http.Request, s *State, acto
 		s.Databases[actor][d.ID] = d
 		*out = in
 		return true, nil
-	}
-	if len(parts) < 4 {
-		return true, bad(404, "接口不存在")
 	}
 	if len(parts) < 4 {
 		return true, bad(404, "接口不存在")
@@ -403,6 +480,7 @@ func (a *App) databaseAPI(w http.ResponseWriter, r *http.Request, s *State, acto
 			if in.Name == "" || len(in.Name) > 100 {
 				return true, bad(400, "表名称无效")
 			}
+			in.Fields = ensureDatabasePrimary(in.Fields)
 			if e := cleanFields(in.Fields); e != nil {
 				return true, e
 			}
@@ -485,7 +563,9 @@ func (a *App) databaseAPI(w http.ResponseWriter, r *http.Request, s *State, acto
 			}
 			v := map[string]string{}
 			for i, f := range t.Fields {
-				if mapping[i] >= 0 && mapping[i] < len(record) {
+				if f.Type == "autonumber" {
+					v[f.ID] = nextAutoNumber(t.Fields, t.Rows, batch, f)
+				} else if mapping[i] >= 0 && mapping[i] < len(record) {
 					v[f.ID] = record[mapping[i]]
 				} else {
 					v[f.ID] = f.DefaultValue
@@ -541,6 +621,14 @@ func (a *App) databaseAPI(w http.ResponseWriter, r *http.Request, s *State, acto
 			if len(t.Rows) >= 2000 || dbRowsUsed(s, actor) >= 50000 {
 				return true, bad(400, "每张表最多 2000 行，账户最多 50000 行")
 			}
+			if in.Values == nil {
+				in.Values = map[string]string{}
+			}
+			for _, f := range t.Fields {
+				if f.Type == "autonumber" {
+					in.Values[f.ID] = nextAutoNumber(t.Fields, t.Rows, nil, f)
+				}
+			}
 			if e := validateRow(t.Fields, in.Values, t.Rows, ""); e != nil {
 				return true, e
 			}
@@ -571,6 +659,14 @@ func (a *App) databaseAPI(w http.ResponseWriter, r *http.Request, s *State, acto
 			if e := decode(w, r, &in); e != nil {
 				return true, e
 			}
+			if in.Values == nil {
+				in.Values = map[string]string{}
+			}
+			for _, f := range t.Fields {
+				if f.Type == "autonumber" {
+					in.Values[f.ID] = t.Rows[ri].Values[f.ID]
+				}
+			}
 			if e := validateRow(t.Fields, in.Values, t.Rows, t.Rows[ri].ID); e != nil {
 				return true, e
 			}
@@ -600,6 +696,10 @@ func (a *App) publicDatabase(w http.ResponseWriter, r *http.Request, owner, slug
 	}
 	var s State
 	if json.Unmarshal(state, &s) != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if blocked, _ := accountRestriction(&s, owner, "databases"); blocked {
 		http.NotFound(w, r)
 		return
 	}
@@ -674,4 +774,3 @@ func publicDatabaseRender(w io.Writer, d UserDatabase, tables []DBTable, selecte
 	const tmpl = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.DB.Name}} · 数据查阅</title><style>body{font:16px system-ui,sans-serif;background:#f4f6fb;color:#182338;margin:0;padding:28px}main{max-width:1080px;margin:auto;background:white;border-radius:16px;padding:28px;box-shadow:0 8px 32px #18233812}h1{margin-top:0}form{display:flex;gap:10px;flex-wrap:wrap;margin:20px 0}input,select,button{font:inherit;padding:10px 12px;border:1px solid #ccd3e0;border-radius:8px}button{background:#2458d3;color:white;border:0}div{overflow:auto}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:12px;border-bottom:1px solid #e6e9f0;max-width:420px;word-break:break-word}th{background:#f8f9fc}p{color:#667085}</style><main><h1>{{.DB.Name}}</h1><p>{{.DB.Description}}</p><form method="get"><select name="table">{{range .Tables}}<option value="{{.ID}}" {{if eq .ID $.Selected}}selected{{end}}>{{.Name}}</option>{{end}}</select><input name="q" value="{{.Query}}" placeholder="查找记录"><button>搜索</button></form>{{if .Current}}<div><table><thead><tr>{{range .Current.Fields}}<th>{{.Name}}</th>{{end}}</tr></thead><tbody>{{range .Rows}}<tr>{{ $row := . }}{{range $.Current.Fields}}<td>{{index $row .ID}}</td>{{end}}</tr>{{else}}<tr><td colspan="20">没有找到记录</td></tr>{{end}}</tbody></table></div>{{else}}<p>暂未开放可查阅的数据表</p>{{end}}</main></html>`
 	template.Must(template.New("db").Funcs(template.FuncMap{"eq": func(a, b string) bool { return a == b }}).Parse(tmpl)).Execute(w, map[string]any{"DB": d, "Tables": tables, "Selected": selected, "Query": q, "Current": t, "Rows": vr})
 }
-

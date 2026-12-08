@@ -148,7 +148,19 @@ class _DatabaseDetailState extends State<DatabaseDetail> {
 
   Future<void> addTable() async {
     final name = TextEditingController();
-    final fields = <Json>[];
+    final fields = <Json>[
+      {
+        'ID': '',
+        'Name': 'ID',
+        'Type': 'autonumber',
+        'Required': true,
+        'Unique': true,
+        'PrimaryKey': true,
+        'Length': 0,
+        'DefaultValue': '',
+        'Options': <String>[]
+      }
+    ];
     final result = await showDialog<bool>(
         context: context,
         builder: (c) => StatefulBuilder(
@@ -177,6 +189,8 @@ class _DatabaseDetailState extends State<DatabaseDetail> {
                                 final n = TextEditingController();
                                 final opts = TextEditingController();
                                 final defaultValue = TextEditingController();
+                                final length =
+                                    TextEditingController(text: '255');
                                 var type = 'text';
                                 var required = false;
                                 var unique = false;
@@ -207,6 +221,21 @@ class _DatabaseDetailState extends State<DatabaseDetail> {
                                                                 value: 'text',
                                                                 child:
                                                                     Text('文本')),
+                                                            DropdownMenuItem(
+                                                                value:
+                                                                    'longtext',
+                                                                child: Text(
+                                                                    '长文本')),
+                                                            DropdownMenuItem(
+                                                                value:
+                                                                    'integer',
+                                                                child:
+                                                                    Text('整数')),
+                                                            DropdownMenuItem(
+                                                                value:
+                                                                    'currency',
+                                                                child:
+                                                                    Text('货币')),
                                                             DropdownMenuItem(
                                                                 value: 'number',
                                                                 child:
@@ -244,6 +273,16 @@ class _DatabaseDetailState extends State<DatabaseDetail> {
                                                                 const InputDecoration(
                                                                     labelText:
                                                                         '选项（逗号分隔）')),
+                                                      if (type == 'text')
+                                                        TextField(
+                                                            controller: length,
+                                                            keyboardType:
+                                                                TextInputType
+                                                                    .number,
+                                                            decoration:
+                                                                const InputDecoration(
+                                                                    labelText:
+                                                                        '文本长度（1–10000）')),
                                                       TextField(
                                                           controller:
                                                               defaultValue,
@@ -285,6 +324,13 @@ class _DatabaseDetailState extends State<DatabaseDetail> {
                                                                         required,
                                                                     'Unique':
                                                                         unique,
+                                                                    'PrimaryKey':
+                                                                        false,
+                                                                    'Length': type ==
+                                                                            'text'
+                                                                        ? int.tryParse(length.text) ??
+                                                                            255
+                                                                        : 0,
                                                                     'Options': type ==
                                                                             'choice'
                                                                         ? opts
@@ -315,7 +361,7 @@ class _DatabaseDetailState extends State<DatabaseDetail> {
                           onPressed: () => Navigator.pop(c, true),
                           child: const Text('创建表'))
                     ])));
-    if (result != true || name.text.trim().isEmpty || fields.isEmpty) return;
+    if (result != true || name.text.trim().isEmpty) return;
     try {
       await widget.api.call('POST', 'databases/${db['ID']}/tables',
           {'Name': name.text.trim(), 'Fields': fields});
@@ -426,8 +472,21 @@ class _DatabaseDetailState extends State<DatabaseDetail> {
                                                                   '字段类型'),
                                                       items: const [
                                                         DropdownMenuItem(
+                                                            value: 'autonumber',
+                                                            child: Text(
+                                                                '自动编号 / 主键')),
+                                                        DropdownMenuItem(
                                                             value: 'text',
                                                             child: Text('文本')),
+                                                        DropdownMenuItem(
+                                                            value: 'longtext',
+                                                            child: Text('长文本')),
+                                                        DropdownMenuItem(
+                                                            value: 'integer',
+                                                            child: Text('整数')),
+                                                        DropdownMenuItem(
+                                                            value: 'currency',
+                                                            child: Text('货币')),
                                                         DropdownMenuItem(
                                                             value: 'number',
                                                             child: Text('数字')),
@@ -460,6 +519,19 @@ class _DatabaseDetailState extends State<DatabaseDetail> {
                                                   icon: const Icon(
                                                       Icons.delete_outline))
                                             ]),
+                                            if (fields[i]['Type'] == 'text')
+                                              TextFormField(
+                                                  initialValue:
+                                                      '${fields[i]['Length'] ?? 255}',
+                                                  keyboardType: TextInputType
+                                                      .number,
+                                                  decoration:
+                                                      const InputDecoration(
+                                                          labelText:
+                                                              '短文本最大长度（1–10000）'),
+                                                  onChanged: (v) => fields[i]
+                                                          ['Length'] =
+                                                      int.tryParse(v) ?? 255),
                                             TextField(
                                                 decoration:
                                                     const InputDecoration(
@@ -516,7 +588,39 @@ class _DatabaseDetailState extends State<DatabaseDetail> {
                                                           setDesigner(() =>
                                                               fields[i][
                                                                       'Unique'] =
-                                                                  v)))
+                                                                  v))),
+                                              SizedBox(
+                                                  width: 180,
+                                                  child: SwitchListTile(
+                                                      dense: true,
+                                                      title: const Text('主键'),
+                                                      value: fields[i][
+                                                                  'PrimaryKey'] ==
+                                                              true ||
+                                                          fields[i]['Type'] ==
+                                                              'autonumber',
+                                                      onChanged: fields[i]
+                                                                  ['Type'] ==
+                                                              'autonumber'
+                                                          ? null
+                                                          : (v) =>
+                                                              setDesigner(() {
+                                                                if (v) {
+                                                                  for (final field
+                                                                      in fields) {
+                                                                    field['PrimaryKey'] =
+                                                                        false;
+                                                                  }
+                                                                  fields[i][
+                                                                          'Required'] =
+                                                                      true;
+                                                                  fields[i][
+                                                                          'Unique'] =
+                                                                      true;
+                                                                }
+                                                                fields[i][
+                                                                    'PrimaryKey'] = v;
+                                                              })))
                                             ])
                                           ]))),
                                 OutlinedButton.icon(
@@ -527,6 +631,8 @@ class _DatabaseDetailState extends State<DatabaseDetail> {
                                               'Type': 'text',
                                               'Required': false,
                                               'Unique': false,
+                                              'PrimaryKey': false,
+                                              'Length': 255,
                                               'DefaultValue': '',
                                               'Options': []
                                             })),
@@ -597,15 +703,21 @@ class _DatabaseDetailState extends State<DatabaseDetail> {
                           builder: (_) => DatabaseTableView(
                               api: widget.api,
                               db: db,
-                              table: t))).then((_) => load())))
+                              table: t,
+                              onDesign: designTable))).then((_) => load())))
       ]));
 }
 
 class DatabaseTableView extends StatefulWidget {
   const DatabaseTableView(
-      {super.key, required this.api, required this.db, required this.table});
+      {super.key,
+      required this.api,
+      required this.db,
+      required this.table,
+      required this.onDesign});
   final Api api;
   final Json db, table;
+  final Future<void> Function(Json) onDesign;
   @override
   State<DatabaseTableView> createState() => _DatabaseTableViewState();
 }
@@ -691,6 +803,7 @@ class _DatabaseTableViewState extends State<DatabaseTableView> {
                         else
                           TextField(
                             controller: ctrls[f['ID']],
+                            readOnly: f['Type'] == 'autonumber',
                             keyboardType: f['Type'] == 'number'
                                 ? const TextInputType.numberWithOptions(
                                     decimal: true)
@@ -704,6 +817,11 @@ class _DatabaseTableViewState extends State<DatabaseTableView> {
                             decoration: InputDecoration(
                                 labelText:
                                     '${f['Name']}${f['Required'] == true ? ' *' : ''}',
+                                helperText: f['Type'] == 'autonumber'
+                                    ? '主键由系统自动生成'
+                                    : (f['Type'] == 'text'
+                                        ? '最长 ${f['Length'] ?? 255} 个字符'
+                                        : null),
                                 hintText:
                                     f['Type'] == 'date' ? 'YYYY-MM-DD' : null),
                           )
@@ -800,6 +918,13 @@ class _DatabaseTableViewState extends State<DatabaseTableView> {
   @override
   Widget build(BuildContext context) => Scaffold(
       appBar: AppBar(title: Text(table['Name']), actions: [
+        IconButton(
+            tooltip: '表设计',
+            onPressed: () async {
+              await widget.onDesign(table);
+              await load();
+            },
+            icon: const Icon(Icons.design_services_outlined)),
         IconButton(
             tooltip: '导出 CSV',
             onPressed: exportCsv,
@@ -898,4 +1023,3 @@ class _DatabaseTableViewState extends State<DatabaseTableView> {
                   ]))
       ]));
 }
-

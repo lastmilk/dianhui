@@ -43,6 +43,9 @@ func (a *App) gitHTTP(w http.ResponseWriter, r *http.Request) {
 	legacyLocked := false
 	projectRead, projectWrite := false, false
 	err := a.view(r.Context(), func(s *State) error {
+		if blocked, reason := accountRestriction(s, user, "git"); blocked {
+			return bad(403, reason)
+		}
 		credential = s.GitCredentials[user]
 		legacyLocked = s.Moderation[user].GitLockedDown
 		for email, acct := range s.Accounts {
@@ -182,8 +185,16 @@ func (a *App) gitHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		var docs map[string]Document
 		var histories map[string][]HistoryRevision
-		_ = a.view(r.Context(), func(s *State) error { docs = s.Documents[owner]; histories = s.Histories; return nil })
-		if used, e := accountUsage(a, r.Context(), owner, docs, histories); e != nil || used > accountQuotaBytes() {
+		var databases map[string]map[string]UserDatabase
+		var quota int64
+		_ = a.view(r.Context(), func(s *State) error {
+			docs = s.Documents[owner]
+			histories = s.Histories
+			databases = s.Databases
+			quota = s.accountQuotaBytes(owner)
+			return nil
+		})
+		if used, e := accountUsage(a, r.Context(), owner, docs, histories, databases); e != nil || used > quota {
 			resetGitRef(repo, oldRef)
 			_ = gitRun(a.Root, "--git-dir", repo, "gc", "--prune=now")
 			http.Error(w, "Account storage quota exceeded", 413)
@@ -437,7 +448,7 @@ func (a *App) importGitHead(actor, owner, slug, repo string) bool {
 			return bad(413, "project source is invalid or too large")
 		}
 		recordHistory(s, owner, slug, actor, "git", "Git push", d.Version, previous)
-		if err := checkAccountDraftQuota(a, context.Background(), owner, s.Documents[owner], previous, d.Draft, s.Histories); err != nil {
+		if err := checkAccountDraftQuota(a, context.Background(), owner, s.Documents[owner], previous, d.Draft, s.accountQuotaBytes(owner), s.Histories, s.Databases); err != nil {
 			return err
 		}
 		d.Version++

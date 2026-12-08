@@ -13,11 +13,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -67,6 +70,8 @@ type Account struct {
 	Username, Salt, Password         string
 	MembershipTier, MembershipPlanID string
 	MembershipUntil                  time.Time
+	Banned, Deleted                  bool
+	BlockedFeatures                  []string
 	PublicRegistration               bool
 	OnboardingCompleted              bool
 }
@@ -83,28 +88,34 @@ type Job struct {
 	Draft                          Draft
 }
 type State struct {
-	Accounts         map[string]Account
-	Invites          map[string]Invite
-	Sessions         map[string]Session
-	Documents        map[string]map[string]Document
-	GitCredentials   map[string]GitCredential
-	MCPCredentials   map[string]MCPCredential
-	Notices          map[string][]Notice
-	Moderation       map[string]ModerationState
-	Workspaces       map[string]Workspace
-	WorkspaceInvites map[string]WorkspaceInvite
-	ProjectRoles     map[string]map[string]string
-	Histories        map[string][]HistoryRevision
-	Databases        map[string]map[string]UserDatabase
-	MembershipPlans  []MembershipPlan
-	PaymentOrders    map[string]MembershipOrder
-	WeChat           WeChatConfig
-	Queue            []Job
-	Running          *Job
+	Accounts              map[string]Account
+	Invites               map[string]Invite
+	Sessions              map[string]Session
+	Documents             map[string]map[string]Document
+	GitCredentials        map[string]GitCredential
+	MCPCredentials        map[string]MCPCredential
+	Notices               map[string][]Notice
+	Moderation            map[string]ModerationState
+	Workspaces            map[string]Workspace
+	WorkspaceInvites      map[string]WorkspaceInvite
+	ProjectRoles          map[string]map[string]string
+	Histories             map[string][]HistoryRevision
+	Databases             map[string]map[string]UserDatabase
+	MembershipPlans       []MembershipPlan
+	PaymentOrders         map[string]MembershipOrder
+	WeChat                WeChatConfig
+	AdminAuth             AdminCredential
+	AdminSessions         map[string]Session
+	MembershipInitialized bool
+	CustomDomains         map[string]CustomDomain
+	Queue                 []Job
+	Running               *Job
 }
 type App struct {
 	DB                  *sql.DB
 	Root, Domain, Image string
+	AdminAttemptMu      sync.Mutex
+	AdminAttempts       map[string]adminAttempt
 }
 type Problem struct {
 	Code   int
@@ -234,6 +245,9 @@ func (a *App) login(w http.ResponseWriter, r *http.Request, register bool) error
 		} else if subtle.ConstantTimeCompare([]byte(password(in.Password, user.Salt)), []byte(user.Password)) != 1 {
 			return bad(401, "邮箱或密码错误")
 		}
+		if user.Banned || user.Deleted {
+			return bad(403, "账户已被封禁或删除，请联系管理员")
+		}
 		username = user.Username
 		ensurePersonalWorkspace(s, username)
 		for key, sess := range s.Sessions {
@@ -260,12 +274,21 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Cache-Control", "no-store")
 	origin := r.Header.Get("Origin")
 	localOrigin := r.Host == "localhost:8080" && origin == "http://localhost:8080"
-	if r.Method != "GET" && origin != "" && origin != "https://"+env("DIANHUI_APP_HOST", "dianhui.linjade.com") && !localOrigin {
+	trustedOrigin := false
+	if origin != "" {
+		if parsed, err := url.Parse(origin); err == nil {
+			trustedOrigin = parsed.Scheme == "https" && strings.EqualFold(parsed.Hostname(), env("DIANHUI_APP_HOST", "dianhui.linjade.com"))
+		}
+	}
+	if r.Method != "GET" && origin != "" && !trustedOrigin && !localOrigin {
 		return bad(403, "请求来源无效")
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/api/")
 	if r.Method == "POST" && path == "wechat/notify" {
 		return a.wechatNotify(w, r)
+	}
+	if strings.HasPrefix(path, "admin/") {
+		return a.adminHTTP(w, r, path)
 	}
 	if r.Method == "POST" && (path == "login" || path == "register") {
 		return a.login(w, r, path == "register")
@@ -305,14 +328,17 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) error {
 		if sess.User == "" || time.Now().After(sess.Expires) {
 			return bad(401, "请登录")
 		}
+		if accountBlocked, reason := accountRestriction(s, sess.User, path); accountBlocked {
+			return bad(403, reason)
+		}
 		docs := s.Documents[sess.User]
+		if handled, err := a.domainAPI(w, r, s, sess.User, path, &out); handled {
+			return err
+		}
 		if handled, err := a.workspaceAPI(w, r, s, sess.User, path, &out); handled {
 			return err
 		}
 		if handled, err := a.databaseAPI(w, r, s, sess.User, path, &out); handled {
-			return err
-		}
-		if handled, err := a.adminAPI(w, r, s, sess.User, path, &out); handled {
 			return err
 		}
 		if handled, err := a.membershipAPI(w, r, s, sess.User, path, &out); handled {
@@ -335,7 +361,7 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) error {
 					addNotice(s, sess.User, "git_security", "Git 源码访问默认兼容邮箱前缀与账户密码，并拥有完整权限。请尽快在个人中心创建专用 Git 账户并按项目配置权限。")
 				}
 			}
-			used, usageErr := accountUsage(a, r.Context(), sess.User, docs, s.Histories)
+			used, usageErr := accountUsage(a, r.Context(), sess.User, docs, s.Histories, s.Databases)
 			if usageErr != nil {
 				return usageErr
 			}
@@ -345,7 +371,7 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) error {
 				suspended = m.SuspendedUntil
 			}
 			account := s.Accounts[findAccountEmail(s, sess.User)]
-			out = map[string]any{"Username": sess.User, "SiteLimit": s.siteLimit(sess.User), "UsedBytes": used, "QuotaBytes": accountQuotaBytes(), "GitConfigured": s.GitCredentials[sess.User].Username != "", "LegacyGitAccess": !m.GitLockedDown, "MCPConfigured": s.MCPCredentials[sess.User].Hash != "", "AttestationRequired": m.AttestationRequired, "WarningCount30Days": len(recentWarnings(m, time.Now().UTC())), "SuspendedUntil": suspended, "OnboardingCompleted": account.OnboardingCompleted}
+			out = map[string]any{"Username": sess.User, "SiteLimit": s.siteLimit(sess.User), "UsedBytes": used, "QuotaBytes": s.accountQuotaBytes(sess.User), "GitConfigured": s.GitCredentials[sess.User].Username != "", "LegacyGitAccess": !m.GitLockedDown, "MCPConfigured": s.MCPCredentials[sess.User].Hash != "", "AttestationRequired": m.AttestationRequired, "WarningCount30Days": len(recentWarnings(m, time.Now().UTC())), "SuspendedUntil": suspended, "OnboardingCompleted": account.OnboardingCompleted}
 		case path == "git/credentials":
 			return a.gitSettings(w, r, s, sess.User, "credentials", &out)
 		case path == "mcp/token":
@@ -456,8 +482,9 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) error {
 			if _, hasBlog := ownerDocs[blogSlug]; hasBlog {
 				documentCount--
 			}
-			if !blog && s.siteLimit(owner) > 0 && documentCount >= 5 {
-				return bad(429, "普通账户最多保留 5 个站点项目，请删除不再使用的项目")
+			limit := s.siteLimit(owner)
+			if !blog && limit > 0 && documentCount >= limit {
+				return bad(429, fmt.Sprintf("当前账户最多保留 %d 个站点项目，请删除不再使用的项目或升级会员", limit))
 			}
 			if err := validateDraft(in.Draft); err != nil {
 				return err
@@ -480,7 +507,7 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) error {
 			doc := Document{ID: token(), Slug: in.Slug, Owner: owner, WorkspaceID: workspaceID, Kind: in.Kind, Draft: in.Draft, Version: 1, Status: "draft"}
 			ownerDocs[in.Slug] = doc
 			recordHistory(s, owner, in.Slug, sess.User, "create", "项目初始版本", doc.Version, doc.Draft)
-			if err := checkAccountDraftQuota(a, r.Context(), owner, ownerDocs, Draft{}, in.Draft, s.Histories); err != nil {
+			if err := checkAccountDraftQuota(a, r.Context(), owner, ownerDocs, Draft{}, in.Draft, s.accountQuotaBytes(owner), s.Histories, s.Databases); err != nil {
 				return err
 			}
 			out = doc
@@ -560,7 +587,7 @@ func (a *App) document(w http.ResponseWriter, r *http.Request, s *State, user st
 			source = "save"
 		}
 		recordHistory(s, owner, slug, user, source, strings.TrimSpace(in.Message), doc.Version, doc.Draft)
-		if err := checkAccountDraftQuota(a, r.Context(), owner, docs, doc.Draft, in.Draft, s.Histories); err != nil {
+		if err := checkAccountDraftQuota(a, r.Context(), owner, docs, doc.Draft, in.Draft, s.accountQuotaBytes(owner), s.Histories, s.Databases); err != nil {
 			return nil, err
 		}
 		doc.Draft = in.Draft
@@ -737,7 +764,10 @@ func (a *App) view(ctx context.Context, use func(*State) error) error {
 func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	host := strings.ToLower(r.Host)
-	if host == "localhost:8080" && r.URL.Path == "/health" && r.Method == "GET" {
+	if parsed, _, err := net.SplitHostPort(host); err == nil {
+		host = parsed
+	}
+	if host == "localhost" && r.URL.Path == "/health" && r.Method == "GET" {
 		available := storageAvailable(a.Root)
 		status := 200
 		var pending int
@@ -752,7 +782,7 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reply(w, status, map[string]any{"pending": pending, "building": running, "storageAvailable": available, "databaseAvailable": err == nil})
 		return
 	}
-	if host == env("DIANHUI_APP_HOST", "dianhui.linjade.com") || host == "localhost:8080" {
+	if host == env("DIANHUI_APP_HOST", "dianhui.linjade.com") || host == "localhost" {
 		if strings.HasPrefix(r.URL.Path, "/git/") {
 			a.gitHTTP(w, r)
 			return
@@ -796,6 +826,42 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	owner, ok := strings.CutSuffix(host, "."+a.Domain)
+	custom := false
+	var customSlug string
+	if !ok {
+		_ = a.view(r.Context(), func(s *State) error {
+			if binding, exists := s.CustomDomains[host]; exists && binding.Status == "active" {
+				owner, customSlug, custom = binding.Owner, binding.Slug, true
+			}
+			return nil
+		})
+		if custom {
+			ok = true
+		}
+	}
+	if custom {
+		blocked := false
+		_ = a.view(r.Context(), func(s *State) error { blocked, _ = accountRestriction(s, owner, "publish"); return nil })
+		if blocked {
+			http.NotFound(w, r)
+			return
+		}
+		if customSlug != blogSlug {
+			if r.URL.Path == "/" {
+				r.URL.Path = "/" + customSlug + "/"
+			} else {
+				r.URL.Path = "/" + customSlug + strings.TrimSuffix(r.URL.Path, "/")
+			}
+		}
+	}
+	if ok && validSlug(owner) {
+		blocked := false
+		_ = a.view(r.Context(), func(s *State) error { blocked, _ = accountRestriction(s, owner, "publish"); return nil })
+		if blocked {
+			http.NotFound(w, r)
+			return
+		}
+	}
 	if ok && validSlug(owner) && strings.HasPrefix(r.URL.Path, "/data/") {
 		shareSlug := strings.Trim(strings.TrimPrefix(r.URL.Path, "/data/"), "/")
 		if strings.Contains(shareSlug, "/") || !validSlug(shareSlug) {
@@ -807,6 +873,12 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	prefix, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
 	blog := r.URL.Path == "/" || prefix == blogSlug || blogPaths[prefix]
+	if custom {
+		blog = customSlug == blogSlug
+		if !blog {
+			prefix = customSlug
+		}
+	}
 	if !ok || !validSlug(owner) || (!blog && !validSlug(prefix)) || (r.Method != "GET" && r.Method != "HEAD") {
 		http.NotFound(w, r)
 		return
@@ -903,7 +975,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	a := &App{db, root, env("DIANHUI_DOMAIN", "nbs.red"), env("DIANHUI_BUILDER_IMAGE", "dianhui-builder")}
+	a := &App{DB: db, Root: root, Domain: env("DIANHUI_DOMAIN", "nbs.red"), Image: env("DIANHUI_BUILDER_IMAGE", "dianhui-builder")}
 	if err := os.MkdirAll(root, 0750); err != nil {
 		log.Fatal(err)
 	}
@@ -911,4 +983,3 @@ func main() {
 	server := &http.Server{Addr: env("DIANHUI_LISTEN", "127.0.0.1:8080"), Handler: a, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	log.Fatal(server.ListenAndServe())
 }
-

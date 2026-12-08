@@ -7,12 +7,14 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,6 +27,9 @@ import (
 type MembershipPlan struct {
 	ID, Name                          string
 	PriceFen, DurationDays, SiteLimit int
+	StorageBytes                      int64
+	HistoryDays, Seats                int
+	CustomDomains                     bool
 	Benefits                          []string
 	Active                            bool
 }
@@ -38,14 +43,177 @@ type WeChatConfig struct {
 	APIV3KeyEncrypted, PrivateKeyEncrypted, PlatformCertificateEncrypted string
 	Enabled                                                              bool
 }
+type AdminCredential struct {
+	Username, Salt, Hash string
+	MustChange           bool
+}
+type CustomDomain struct {
+	Domain, Owner, Slug, Status, VerificationTarget string
+	CreatedAt, VerifiedAt                           time.Time
+}
+type adminAttempt struct {
+	Since time.Time
+	Count int
+}
 
-func isDianhuiAdmin(user string) bool {
-	for _, value := range strings.Split(env("DIANHUI_ADMIN_USERS", ""), ",") {
-		if strings.EqualFold(strings.TrimSpace(value), user) {
-			return true
-		}
+func (a *App) adminLoginAllowed(ip string) bool {
+	a.AdminAttemptMu.Lock()
+	defer a.AdminAttemptMu.Unlock()
+	if a.AdminAttempts == nil {
+		a.AdminAttempts = map[string]adminAttempt{}
 	}
-	return false
+	attempt := a.AdminAttempts[ip]
+	if time.Since(attempt.Since) > 15*time.Minute {
+		delete(a.AdminAttempts, ip)
+		return true
+	}
+	return attempt.Count < 5
+}
+func (a *App) recordAdminLogin(ip string, success bool) {
+	a.AdminAttemptMu.Lock()
+	defer a.AdminAttemptMu.Unlock()
+	if a.AdminAttempts == nil {
+		a.AdminAttempts = map[string]adminAttempt{}
+	}
+	if success {
+		delete(a.AdminAttempts, ip)
+		return
+	}
+	attempt := a.AdminAttempts[ip]
+	if time.Since(attempt.Since) > 15*time.Minute {
+		attempt = adminAttempt{Since: time.Now()}
+	}
+	attempt.Count++
+	a.AdminAttempts[ip] = attempt
+}
+
+func defaultMembershipPlans() []MembershipPlan {
+	gib := int64(1 << 30)
+	return []MembershipPlan{
+		{ID: "creator-monthly", Name: "创作者月度会员", PriceFen: 1900, DurationDays: 30, SiteLimit: 10, StorageBytes: 5 * gib, HistoryDays: 90, Seats: 1, Active: true, Benefits: []string{"10 个公开站点", "5 GB 存储", "90 天版本保留"}},
+		{ID: "creator-yearly", Name: "创作者年度会员", PriceFen: 16800, DurationDays: 365, SiteLimit: 10, StorageBytes: 5 * gib, HistoryDays: 90, Seats: 1, Active: true, Benefits: []string{"10 个公开站点", "5 GB 存储", "90 天版本保留"}},
+		{ID: "pro-monthly", Name: "专业版月度会员", PriceFen: 3900, DurationDays: 30, SiteLimit: 30, StorageBytes: 20 * gib, HistoryDays: 365, Seats: 1, CustomDomains: true, Active: true, Benefits: []string{"30 个公开站点", "20 GB 存储", "365 天版本保留", "自定义域名"}},
+		{ID: "pro-yearly", Name: "专业版年度会员", PriceFen: 38800, DurationDays: 365, SiteLimit: 30, StorageBytes: 20 * gib, HistoryDays: 365, Seats: 1, CustomDomains: true, Active: true, Benefits: []string{"30 个公开站点", "20 GB 存储", "365 天版本保留", "自定义域名"}},
+		{ID: "team-monthly", Name: "团队版月度会员", PriceFen: 9900, DurationDays: 30, SiteLimit: 50, StorageBytes: 50 * gib, HistoryDays: 365, Seats: 5, CustomDomains: true, Active: true, Benefits: []string{"50 个公开站点", "50 GB 共享存储", "5 个成员席位", "成员权限与审核", "自定义域名"}},
+		{ID: "team-yearly", Name: "团队版年度会员", PriceFen: 99000, DurationDays: 365, SiteLimit: 50, StorageBytes: 50 * gib, HistoryDays: 365, Seats: 5, CustomDomains: true, Active: true, Benefits: []string{"50 个公开站点", "50 GB 共享存储", "5 个成员席位", "成员权限与审核", "自定义域名"}},
+	}
+}
+
+func adminSessionKey(r *http.Request) string {
+	if v, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+		return digest(v)
+	}
+	if c, e := r.Cookie("__Host-dianhui-admin"); e == nil {
+		return digest(c.Value)
+	}
+	return ""
+}
+func adminCookie(w http.ResponseWriter, value string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{Name: "__Host-dianhui-admin", Value: value, Path: "/", MaxAge: maxAge, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+}
+
+func (a *App) adminHTTP(w http.ResponseWriter, r *http.Request, path string) error {
+	w.Header().Set("Cache-Control", "no-store")
+	if path == "admin/login" {
+		if r.Method != "POST" {
+			return bad(405, "请求方法不支持")
+		}
+		var in struct{ Username, Password string }
+		if e := decode(w, r, &in); e != nil {
+			return e
+		}
+		if len(in.Password) > 128 {
+			return bad(400, "密码长度无效")
+		}
+		ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+		if ip == "" {
+			ip = r.RemoteAddr
+		}
+		if !a.adminLoginAllowed(ip) {
+			return bad(429, "登录尝试次数过多，请 15 分钟后再试")
+		}
+		value := token()
+		var mustChange bool
+		err := a.update(r.Context(), func(s *State) error {
+			if s.AdminAuth.Username == "" {
+				salt := token()
+				s.AdminAuth = AdminCredential{Username: "admin", Salt: salt, Hash: password("123456", salt), MustChange: true}
+			}
+			if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(in.Username)), []byte(s.AdminAuth.Username)) != 1 || subtle.ConstantTimeCompare([]byte(password(in.Password, s.AdminAuth.Salt)), []byte(s.AdminAuth.Hash)) != 1 {
+				return bad(401, "后台用户名或密码错误")
+			}
+			s.AdminSessions[digest(value)] = Session{User: s.AdminAuth.Username, Expires: time.Now().Add(12 * time.Hour)}
+			mustChange = s.AdminAuth.MustChange
+			return nil
+		})
+		if err != nil {
+			a.recordAdminLogin(ip, false)
+			return err
+		}
+		a.recordAdminLogin(ip, true)
+		adminCookie(w, value, 12*60*60)
+		reply(w, 200, map[string]any{"Username": "admin", "MustChange": mustChange})
+		return nil
+	}
+	key := adminSessionKey(r)
+	if key == "" {
+		return bad(401, "请先登录管理后台")
+	}
+	if path == "admin/logout" && r.Method == "POST" {
+		err := a.update(r.Context(), func(s *State) error { delete(s.AdminSessions, key); return nil })
+		adminCookie(w, "", -1)
+		reply(w, 200, map[string]bool{"LoggedOut": true})
+		return err
+	}
+	var out any
+	access := a.update
+	if r.Method == "GET" {
+		access = a.view
+	}
+	err := access(r.Context(), func(s *State) error {
+		session := s.AdminSessions[key]
+		if session.User == "" || time.Now().After(session.Expires) {
+			return bad(401, "管理后台会话已过期")
+		}
+		if s.AdminAuth.MustChange && path != "admin/password" && path != "admin/status" {
+			return bad(428, "首次登录必须先修改后台密码")
+		}
+		if path == "admin/password" {
+			if r.Method != "PUT" {
+				return bad(405, "请求方法不支持")
+			}
+			var in struct{ CurrentPassword, NewPassword string }
+			if e := decode(w, r, &in); e != nil {
+				return e
+			}
+			if subtle.ConstantTimeCompare([]byte(password(in.CurrentPassword, s.AdminAuth.Salt)), []byte(s.AdminAuth.Hash)) != 1 {
+				return bad(401, "当前密码错误")
+			}
+			if len(in.NewPassword) < 12 || len(in.NewPassword) > 128 || in.NewPassword == "123456" {
+				return bad(400, "新密码需为 12–128 位且不能使用默认密码")
+			}
+			salt := token()
+			s.AdminAuth.Salt = salt
+			s.AdminAuth.Hash = password(in.NewPassword, salt)
+			s.AdminAuth.MustChange = false
+			out = map[string]bool{"Changed": true}
+			return nil
+		}
+		handled, e := a.adminAPI(w, r, s, "admin", path, &out)
+		if !handled {
+			return bad(404, "后台接口不存在")
+		}
+		return e
+	})
+	if err != nil {
+		return err
+	}
+	if out == nil {
+		reply(w, 204, nil)
+	} else {
+		reply(w, 200, out)
+	}
+	return nil
 }
 
 func (a *App) adminKey() ([]byte, error) {
@@ -137,17 +305,17 @@ func (a *App) adminAPI(w http.ResponseWriter, r *http.Request, s *State, user, p
 	if path != "admin" && !strings.HasPrefix(path, "admin/") {
 		return false, nil
 	}
-	if !isDianhuiAdmin(user) {
-		return true, bad(403, "此账户未获后台管理授权")
-	}
 	parts := strings.Split(path, "/")
 	switch {
 	case path == "admin/status" && r.Method == "GET":
-		*out = map[string]any{"Admin": true, "MembershipApproved": env("DIANHUI_MEMBERSHIP_APPROVED", "") == "1"}
+		*out = map[string]any{"Admin": true, "MembershipApproved": true, "MustChange": s.AdminAuth.MustChange}
 		return true, nil
 	case path == "admin/overview" && r.Method == "GET":
 		members := []map[string]any{}
 		for address, account := range s.Accounts {
+			if account.Deleted {
+				continue
+			}
 			until := any(nil)
 			if !account.MembershipUntil.IsZero() {
 				until = account.MembershipUntil
@@ -160,13 +328,130 @@ func (a *App) adminAPI(w http.ResponseWriter, r *http.Request, s *State, user, p
 					tier = "legacy"
 				}
 			}
-			members = append(members, map[string]any{"Email": address, "Username": account.Username, "Tier": tier, "Until": until})
+			members = append(members, map[string]any{"Email": address, "Username": account.Username, "Tier": tier, "Until": until, "Banned": account.Banned, "BlockedFeatures": account.BlockedFeatures, "PlanID": account.MembershipPlanID})
 		}
 		orders := make([]MembershipOrder, 0, len(s.PaymentOrders))
 		for _, order := range s.PaymentOrders {
 			orders = append(orders, order)
 		}
 		*out = map[string]any{"Members": members, "Plans": s.MembershipPlans, "Orders": orders, "WeChatEnabled": s.WeChat.Enabled}
+		return true, nil
+	case path == "admin/users" && r.Method == "POST":
+		var in struct{ Email, Username, Password string }
+		if e := decode(w, r, &in); e != nil {
+			return true, e
+		}
+		in.Email = email(in.Email)
+		in.Username = strings.ToLower(strings.TrimSpace(in.Username))
+		if in.Email == "" || !validSlug(in.Username) || len(in.Password) < 12 || len(in.Password) > 128 {
+			return true, bad(400, "邮箱、用户名或 12–128 位密码无效")
+		}
+		if len(s.Accounts) >= 10000 {
+			return true, bad(409, "账户容量已满")
+		}
+		for _, a := range s.Accounts {
+			if a.Username == in.Username {
+				return true, bad(409, "用户名已存在")
+			}
+		}
+		if _, ok := s.Accounts[in.Email]; ok {
+			return true, bad(409, "邮箱已注册")
+		}
+		salt := token()
+		s.Accounts[in.Email] = Account{Username: in.Username, Salt: salt, Password: password(in.Password, salt), MembershipTier: "free", PublicRegistration: true}
+		s.Documents[in.Username] = map[string]Document{}
+		ensurePersonalWorkspace(s, in.Username)
+		*out = map[string]string{"Username": in.Username, "Email": in.Email}
+		return true, nil
+	case len(parts) == 3 && parts[1] == "users" && r.Method == "PUT":
+		user := parts[2]
+		var target *Account
+		var address string
+		for emailAddress, a := range s.Accounts {
+			if a.Username == user {
+				copy := a
+				target = &copy
+				address = emailAddress
+				break
+			}
+		}
+		if target == nil || target.Deleted {
+			return true, bad(404, "账户不存在")
+		}
+		var in struct {
+			PlanID          string
+			Until           time.Time
+			Banned          bool
+			BlockedFeatures []string
+		}
+		if e := decode(w, r, &in); e != nil {
+			return true, e
+		}
+		allowed := map[string]bool{"database": true, "publish": true, "git": true, "mcp": true, "blog": true, "storage": true}
+		for _, feature := range in.BlockedFeatures {
+			if !allowed[feature] {
+				return true, bad(400, "封禁功能标识无效")
+			}
+		}
+		if in.PlanID != "" && in.PlanID != "free" {
+			var plan *MembershipPlan
+			for i := range s.MembershipPlans {
+				if s.MembershipPlans[i].ID == in.PlanID {
+					plan = &s.MembershipPlans[i]
+					break
+				}
+			}
+			if plan == nil {
+				return true, bad(404, "会员档位不存在")
+			}
+			target.MembershipTier = "member"
+			target.MembershipPlanID = plan.ID
+			if in.Until.IsZero() {
+				in.Until = time.Now().UTC().Add(time.Duration(plan.DurationDays) * 24 * time.Hour)
+			}
+		} else {
+			target.MembershipTier = "free"
+			target.MembershipPlanID = ""
+			in.Until = time.Time{}
+		}
+		target.MembershipUntil = in.Until
+		target.Banned = in.Banned
+		target.BlockedFeatures = in.BlockedFeatures
+		s.Accounts[address] = *target
+		for k, sess := range s.Sessions {
+			if sess.User == user && (target.Banned || target.Deleted) {
+				delete(s.Sessions, k)
+			}
+		}
+		*out = map[string]any{"Saved": true, "Username": user, "MembershipTier": target.MembershipTier, "MembershipUntil": target.MembershipUntil, "Banned": target.Banned, "BlockedFeatures": target.BlockedFeatures}
+		return true, nil
+	case len(parts) == 3 && parts[1] == "users" && r.Method == "DELETE":
+		user := parts[2]
+		found := false
+		for emailAddress, a := range s.Accounts {
+			if a.Username == user && !a.Deleted {
+				a.Deleted = true
+				a.Banned = true
+				s.Accounts[emailAddress] = a
+				found = true
+			}
+		}
+		if !found {
+			return true, bad(404, "账户不存在")
+		}
+		for k, sess := range s.Sessions {
+			if sess.User == user {
+				delete(s.Sessions, k)
+			}
+		}
+		*out = map[string]bool{"Deleted": true}
+		return true, nil
+	case path == "admin/domains" && r.Method == "GET":
+		list := make([]CustomDomain, 0, len(s.CustomDomains))
+		for _, d := range s.CustomDomains {
+			list = append(list, d)
+		}
+		*out = list
 		return true, nil
 	case path == "admin/wechat" && r.Method == "GET":
 		*out = map[string]any{"AppID": s.WeChat.AppID, "MerchantID": s.WeChat.MerchantID, "CertificateSerial": s.WeChat.CertificateSerial, "NotifyURL": s.WeChat.NotifyURL, "Enabled": s.WeChat.Enabled, "HasAPIV3Key": s.WeChat.APIV3KeyEncrypted != "", "HasPrivateKey": s.WeChat.PrivateKeyEncrypted != "", "HasPlatformCertificate": s.WeChat.PlatformCertificateEncrypted != ""}
@@ -239,8 +524,9 @@ func (a *App) adminAPI(w http.ResponseWriter, r *http.Request, s *State, user, p
 			return true, bad(400, "会员方案参数无效（最多 10 档，价格不高于 100000 元，周期 1–3650 天）")
 		}
 		in.ID = dbToken()
-		in.Active = false
-		in.Benefits = []string{}
+		if in.StorageBytes < 0 || in.StorageBytes > 1<<50 || in.HistoryDays < 0 || in.HistoryDays > 3650 || in.Seats < 1 || in.Seats > 500 {
+			return true, bad(400, "会员方案空间、历史保留或席位参数无效")
+		}
 		s.MembershipPlans = append(s.MembershipPlans, in)
 		*out = in
 		return true, nil
@@ -256,9 +542,6 @@ func (a *App) adminAPI(w http.ResponseWriter, r *http.Request, s *State, user, p
 			}
 			if strings.TrimSpace(in.Name) == "" || in.PriceFen < 1 || in.PriceFen > 10000000 || in.DurationDays < 1 || in.DurationDays > 3650 || in.SiteLimit < 0 || in.SiteLimit > 10000 {
 				return true, bad(400, "会员方案参数无效")
-			}
-			if in.Active && env("DIANHUI_MEMBERSHIP_APPROVED", "") != "1" {
-				return true, bad(409, "会员权益方案尚待站点所有者审阅，暂不可启用会员销售")
 			}
 			in.ID = id
 			s.MembershipPlans[i] = in
@@ -313,9 +596,6 @@ func (a *App) membershipAPI(w http.ResponseWriter, r *http.Request, s *State, us
 		if r.Method != "POST" {
 			return true, bad(405, "请求方法不支持")
 		}
-		if env("DIANHUI_MEMBERSHIP_APPROVED", "") != "1" {
-			return true, bad(409, "会员商业方案正在审阅，暂未开放购买")
-		}
 		pending := 0
 		recent := time.Time{}
 		for _, old := range s.PaymentOrders {
@@ -363,9 +643,6 @@ func (a *App) membershipAPI(w http.ResponseWriter, r *http.Request, s *State, us
 }
 func activeMembershipPlans(s *State) []MembershipPlan {
 	out := []MembershipPlan{}
-	if env("DIANHUI_MEMBERSHIP_APPROVED", "") != "1" {
-		return out
-	}
 	for _, p := range s.MembershipPlans {
 		if p.Active {
 			out = append(out, p)
@@ -595,4 +872,3 @@ func (a *App) wechatNotify(w http.ResponseWriter, r *http.Request) error {
 		return nil
 	})
 }
-

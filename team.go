@@ -111,7 +111,7 @@ func (a *App) historyAPI(w http.ResponseWriter, r *http.Request, s *State, actor
 			return true, err
 		}
 		recordHistory(s, owner, slug, actor, "restore", "恢复至版本 "+strings.TrimSpace(target.ID[:8]), doc.Version, doc.Draft)
-		if err := checkAccountDraftQuota(a, r.Context(), owner, docs, doc.Draft, target.Draft, s.Histories); err != nil {
+		if err := checkAccountDraftQuota(a, r.Context(), owner, docs, doc.Draft, target.Draft, s.accountQuotaBytes(owner), s.Histories, s.Databases); err != nil {
 			return true, err
 		}
 		doc.Draft = target.Draft
@@ -479,4 +479,3 @@ func subtleStringEqual(a, b string) bool {
 	}
 	return diff == 0
 }
-

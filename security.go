@@ -72,8 +72,26 @@ func normalizeState(s *State) {
 	if s.PaymentOrders == nil {
 		s.PaymentOrders = map[string]MembershipOrder{}
 	}
+	if s.AdminSessions == nil {
+		s.AdminSessions = map[string]Session{}
+	}
+	if s.CustomDomains == nil {
+		s.CustomDomains = map[string]CustomDomain{}
+	}
 	if s.MembershipPlans == nil {
 		s.MembershipPlans = []MembershipPlan{}
+	}
+	if !s.MembershipInitialized {
+		if len(s.MembershipPlans) == 0 {
+			s.MembershipPlans = defaultMembershipPlans()
+		} else {
+			// The owner approved the saved commercial proposal. Activate its
+			// already-reviewed tiers during the one-time migration.
+			for i := range s.MembershipPlans {
+				s.MembershipPlans[i].Active = true
+			}
+		}
+		s.MembershipInitialized = true
 	}
 	if s.Accounts == nil {
 		s.Accounts = map[string]Account{}
@@ -158,7 +176,57 @@ func accountQuotaBytes() int64 {
 	return int64(envInt("DIANHUI_ACCOUNT_QUOTA_MIB", 250)) << 20
 }
 
-func accountUsage(a *App, ctx context.Context, username string, docs map[string]Document, histories ...map[string][]HistoryRevision) (int64, error) {
+func (s *State) accountQuotaBytes(username string) int64 {
+	for _, account := range s.Accounts {
+		if account.Username != username {
+			continue
+		}
+		if account.MembershipTier == "member" && (account.MembershipUntil.IsZero() || account.MembershipUntil.After(time.Now())) {
+			for _, plan := range s.MembershipPlans {
+				if plan.ID == account.MembershipPlanID && plan.StorageBytes > 0 {
+					return plan.StorageBytes
+				}
+			}
+		}
+	}
+	return accountQuotaBytes()
+}
+
+func accountRestriction(s *State, username, path string) (bool, string) {
+	var account Account
+	for _, candidate := range s.Accounts {
+		if candidate.Username == username {
+			account = candidate
+			break
+		}
+	}
+	if account.Banned || account.Deleted {
+		return true, "账号已被停用，请联系管理员"
+	}
+	feature := ""
+	switch {
+	case strings.HasPrefix(path, "databases"):
+		feature = "database"
+	case strings.HasPrefix(path, "mcp/"):
+		feature = "mcp"
+	case strings.HasPrefix(path, "git/"):
+		feature = "git"
+	case strings.Contains(path, "/assets"):
+		feature = "storage"
+	case strings.Contains(path, "publish") || strings.HasSuffix(path, "/attest"):
+		feature = "publish"
+	case strings.Contains(path, "blog"):
+		feature = "blog"
+	}
+	for _, blocked := range account.BlockedFeatures {
+		if blocked == feature && feature != "" {
+			return true, "此账号暂时无法使用该功能"
+		}
+	}
+	return false, ""
+}
+
+func accountUsage(a *App, ctx context.Context, username string, docs map[string]Document, histories map[string][]HistoryRevision, databases map[string]map[string]UserDatabase) (int64, error) {
 	var used int64
 	repoRoot := filepath.Join(a.Root, "git", username)
 	if n, err := directorySize(repoRoot); err != nil {
@@ -196,7 +264,7 @@ func accountUsage(a *App, ctx context.Context, username string, docs map[string]
 	}
 	if len(histories) > 0 {
 		prefix := username + "/"
-		for key, revisions := range histories[0] {
+		for key, revisions := range histories {
 			if strings.HasPrefix(key, prefix) {
 				b, err := json.Marshal(revisions)
 				if err != nil {
@@ -205,6 +273,11 @@ func accountUsage(a *App, ctx context.Context, username string, docs map[string]
 				used += int64(len(b))
 			}
 		}
+	}
+	if b, err := json.Marshal(databases[username]); err != nil {
+		return 0, err
+	} else {
+		used += int64(len(b))
 	}
 	return used, nil
 }
@@ -248,8 +321,8 @@ func checkDraftQuota(d Draft) error {
 	return nil
 }
 
-func checkAccountDraftQuota(a *App, ctx context.Context, username string, docs map[string]Document, old, next Draft, histories ...map[string][]HistoryRevision) error {
-	used, err := accountUsage(a, ctx, username, docs, histories...)
+func checkAccountDraftQuota(a *App, ctx context.Context, username string, docs map[string]Document, old, next Draft, quota int64, histories map[string][]HistoryRevision, databases map[string]map[string]UserDatabase) error {
+	used, err := accountUsage(a, ctx, username, docs, histories, databases)
 	if err != nil {
 		return err
 	}
@@ -262,7 +335,10 @@ func checkAccountDraftQuota(a *App, ctx context.Context, username string, docs m
 	if err != nil {
 		return err
 	}
-	if used+int64(len(nextBytes)) > accountQuotaBytes() {
+	if quota <= 0 {
+		quota = accountQuotaBytes()
+	}
+	if used+int64(len(nextBytes)) > quota {
 		return bad(413, "账户存储空间已达上限，请删除不再使用的站点或文件")
 	}
 	return nil
@@ -326,4 +402,3 @@ func publicationAllowed(s *State, username string) error {
 	}
 	return nil
 }
-
