@@ -299,7 +299,11 @@ func (a *App) membershipAPI(w http.ResponseWriter, r *http.Request, s *State, us
 		if tier == "" {
 			tier = "legacy"
 		}
-		*out = map[string]any{"Tier": tier, "PlanID": account.MembershipPlanID, "Until": account.MembershipUntil, "Plans": activeMembershipPlans(s)}
+		var until any
+		if !account.MembershipUntil.IsZero() {
+			until = account.MembershipUntil
+		}
+		*out = map[string]any{"Tier": tier, "PlanID": account.MembershipPlanID, "Until": until, "Plans": activeMembershipPlans(s)}
 		return true, nil
 	case "membership/orders":
 		if r.Method != "POST" {
@@ -307,6 +311,22 @@ func (a *App) membershipAPI(w http.ResponseWriter, r *http.Request, s *State, us
 		}
 		if env("DIANHUI_MEMBERSHIP_APPROVED", "") != "1" {
 			return true, bad(409, "会员商业方案正在审阅，暂未开放购买")
+		}
+		pending := 0
+		recent := time.Time{}
+		for _, old := range s.PaymentOrders {
+			if old.User == user && old.Status == "pending" {
+				pending++
+				if old.CreatedAt.After(recent) {
+					recent = old.CreatedAt
+				}
+			}
+		}
+		if pending >= 3 {
+			return true, bad(429, "最多保留 3 笔待支付订单")
+		}
+		if !recent.IsZero() && time.Since(recent) < 30*time.Second {
+			return true, bad(429, "请稍后再创建新的支付订单")
 		}
 		var in struct{ PlanID string }
 		if e := decode(w, r, &in); e != nil {
