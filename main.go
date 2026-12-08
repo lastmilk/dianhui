@@ -665,8 +665,14 @@ func (a *App) document(w http.ResponseWriter, r *http.Request, s *State, user st
 
 func (s *State) siteLimit(username string) int {
 	for _, account := range s.Accounts {
-		if account.Username == username && account.PublicRegistration {
-			if account.MembershipTier != "" && account.MembershipTier != "free" && account.MembershipTier != "legacy" {
+		if account.Username == username {
+			if account.MembershipTier == "" || account.MembershipTier == "free" {
+				return 3
+			}
+			if account.MembershipTier == "legacy" {
+				return 0
+			}
+			if account.MembershipTier != "" && account.MembershipTier != "free" {
 				if !account.MembershipUntil.IsZero() && !time.Now().Before(account.MembershipUntil) {
 					return 3
 				}
@@ -680,7 +686,7 @@ func (s *State) siteLimit(username string) int {
 			return 3
 		}
 	}
-	return 0
+	return 3
 }
 
 func (s *State) checkDeploymentLimit(username string, target Document) error {
@@ -892,27 +898,6 @@ func main() {
 		log.Fatal(err)
 	}
 	a := &App{db, root, env("DIANHUI_DOMAIN", "nbs.red"), env("DIANHUI_BUILDER_IMAGE", "dianhui-builder")}
-	if len(os.Args) == 3 && os.Args[1] == "invite" {
-		address := email(os.Args[2])
-		if address == "" {
-			log.Fatal("invalid email")
-		}
-		value := token()
-		err = a.update(context.Background(), func(s *State) error {
-			for key, i := range s.Invites {
-				if i.Email == address || time.Now().After(i.Expires) {
-					delete(s.Invites, key)
-				}
-			}
-			s.Invites[digest(value)] = Invite{address, time.Now().Add(48 * time.Hour)}
-			return nil
-		})
-		if err != nil {
-			log.Fatal(err)
-		}
-		fmt.Println(value)
-		return
-	}
 	if err := os.MkdirAll(root, 0750); err != nil {
 		log.Fatal(err)
 	}
