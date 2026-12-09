@@ -6,13 +6,27 @@ import 'package:flutter/foundation.dart';
 // Keep the SDK Material import for supported Flutter versions before 3.50.
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter_code_editor/flutter_code_editor.dart';
+import 'package:flutter_highlight/themes/github.dart';
+import 'captcha.dart' as captcha;
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
+import 'package:highlight/languages/bash.dart' as hl_bash;
+import 'package:highlight/languages/css.dart' as hl_css;
+import 'package:highlight/languages/javascript.dart' as hl_js;
+import 'package:highlight/languages/json.dart' as hl_json;
+import 'package:highlight/languages/markdown.dart' as hl_markdown;
+import 'package:highlight/languages/php.dart' as hl_php;
+import 'package:highlight/languages/plaintext.dart' as hl_text;
+import 'package:highlight/languages/xml.dart' as hl_xml;
+import 'package:highlight/languages/yaml.dart' as hl_yaml;
+import 'package:url_launcher/url_launcher.dart';
 import 'package:tdesign_flutter/tdesign_flutter.dart' as td;
 
 part 'workspace_ui.dart';
 part 'database_ui.dart';
+part 'static_host_ui.dart';
 
 void main() => runApp(const Dianhui());
 
@@ -135,6 +149,9 @@ String blocksToMarkdown(List<Json> source) {
       case 'asset':
         out.add('![$text](dianhui-asset:${block['URL']})');
         break;
+      case 'database':
+        out.add('{{dianhui-data:$text/${block['URL']}}}');
+        break;
       default:
         out.add(text);
     }
@@ -168,6 +185,18 @@ List<Json> markdownToBlocks(String source) {
       code = !code;
     } else if (code) {
       codeLines.add(line);
+    } else if (RegExp(
+            r'^\{\{dianhui-data:([a-z][a-z0-9-]{0,38}[a-z0-9])/([A-Za-z0-9_-]{4,64})\}\}$')
+        .hasMatch(line.trim())) {
+      flush();
+      final match = RegExp(
+              r'^\{\{dianhui-data:([a-z][a-z0-9-]{0,38}[a-z0-9])/([A-Za-z0-9_-]{4,64})\}\}$')
+          .firstMatch(line.trim())!;
+      result.add({
+        'Kind': 'database',
+        'Text': match.group(1)!,
+        'URL': match.group(2)!
+      });
     } else if (line.trim().startsWith('|') && line.trim().endsWith('|')) {
       flush();
       table.add(line);
@@ -262,6 +291,11 @@ class _WorkspaceState extends State<Workspace> {
   final email = TextEditingController();
   final password = TextEditingController();
   final username = TextEditingController();
+  final phone = TextEditingController();
+  final smsCode = TextEditingController();
+  Json authConfig = {};
+  Json membership = {};
+  Json appearance = {};
   String? user;
   String? error;
   bool busy = true;
@@ -271,6 +305,7 @@ class _WorkspaceState extends State<Workspace> {
   List<Json> workspaces = [];
   List<Json> databases = [];
   String? activeWorkspaceId;
+  bool get isPremium => membership['Active'] == true;
 
   @override
   void initState() {
@@ -280,7 +315,7 @@ class _WorkspaceState extends State<Workspace> {
 
   @override
   void dispose() {
-    for (final controller in [email, password, username]) {
+    for (final controller in [email, password, username, phone, smsCode]) {
       controller.dispose();
     }
     super.dispose();
@@ -288,10 +323,13 @@ class _WorkspaceState extends State<Workspace> {
 
   Future<void> restore() async {
     try {
+      authConfig = (await api.call('GET', 'captcha/config') as Json);
       if (!kIsWeb) api.token = await Api.storage.read(key: 'session');
-      final me = await api.call('GET', 'me') as Json;
-      user = me['Username'] as String;
-      await refresh();
+      final session = await api.call('GET', 'session') as Json;
+      if (session['Authenticated'] == true) {
+        user = session['Username'] as String;
+        await refresh();
+      }
     } catch (_) {
       // A new or expired session opens the sign-in form.
     } finally {
@@ -306,6 +344,12 @@ class _WorkspaceState extends State<Workspace> {
       ..sort((a, b) => (a['Slug'] as String).compareTo(b['Slug'] as String));
     workspaces = (await api.call('GET', 'workspaces') as List).cast<Json>();
     databases = (await api.call('GET', 'databases') as List).cast<Json>();
+    membership = await api.call('GET', 'membership') as Json;
+    if (membership['Active'] == true) {
+      appearance = await api.call('GET', 'me/ui') as Json;
+    } else {
+      appearance = {};
+    }
     if (!workspaces.any((w) => w['ID'] == activeWorkspaceId)) {
       final personal = workspaces.where((w) => w['Personal'] == true);
       final selected = personal.isNotEmpty
@@ -331,12 +375,33 @@ class _WorkspaceState extends State<Workspace> {
 
   Future<void> authenticate() async {
     await run(() async {
+      final emailValue = email.text.trim();
+      final passwordBytes = utf8.encode(password.text).length;
+      if (!RegExp(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+              .hasMatch(emailValue) ||
+          emailValue.length > 254) {
+        throw StateError('请输入有效邮箱地址');
+      }
+      if (passwordBytes < 12 || passwordBytes > 128) {
+        throw StateError('密码长度需为 12–128 字节');
+      }
+      Json? captchaProof;
+      if (authConfig['GeeTestRequired'] == true) {
+        captchaProof =
+            await captcha.runGeeTest(authConfig['CaptchaID'] as String);
+        if (captchaProof == null) throw Exception('请完成极验验证后再继续');
+      }
       final result =
           await api.call('POST', registering ? 'register' : 'login', {
-        'Email': email.text,
+        'Email': emailValue,
         'Password': password.text,
         'Mobile': !kIsWeb,
         if (registering) 'Username': username.text,
+        if (registering && authConfig['SMSRegistrationRequired'] == true)
+          'Phone': phone.text.trim(),
+        if (registering && authConfig['SMSRegistrationRequired'] == true)
+          'SMSCode': smsCode.text.trim(),
+        if (captchaProof != null) 'Captcha': captchaProof,
       }) as Json;
       await api.setToken(result['Token'] as String?);
       password.clear();
@@ -344,6 +409,26 @@ class _WorkspaceState extends State<Workspace> {
       await refresh();
     });
     if (user != null && mounted) await maybeShowOnboarding();
+  }
+
+  Future<void> sendRegistrationCode() async {
+    await run(() async {
+      Json? captchaProof;
+      if (authConfig['GeeTestRequired'] == true) {
+        captchaProof =
+            await captcha.runGeeTest(authConfig['CaptchaID'] as String);
+        if (captchaProof == null) throw Exception('请先完成极验验证');
+      }
+      await api.call('POST', 'sms/send', {
+        'Phone': phone.text.trim(),
+        if (captchaProof != null) 'Captcha': captchaProof,
+      });
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('验证码已发送，请查收短信')),
+        );
+      }
+    });
   }
 
   Future<void> maybeShowOnboarding() async {
@@ -381,6 +466,7 @@ class _WorkspaceState extends State<Workspace> {
     await Navigator.of(context).push(MaterialPageRoute<void>(
       builder: (_) => PersonalCenter(api: api, username: user!),
     ));
+    if (mounted) await run(refresh);
   }
 
   Future<void> create() async {
@@ -884,6 +970,8 @@ class _EditorState extends State<Editor> {
               formatTool(Icons.horizontal_rule, '分隔线',
                   () => insertAtCursor('\n---\n')),
               formatTool(Icons.history, '历史版本', showHistory),
+              if (isBlog)
+                formatTool(Icons.storage, '插入共享数据库', addDatabaseEmbed),
               const SizedBox(width: 10),
             ]),
           ),
@@ -978,6 +1066,10 @@ class _EditorState extends State<Editor> {
   }
 
   Future<void> addBlock(String kind) async {
+    if (kind == 'database') {
+      await addDatabaseEmbed();
+      return;
+    }
     if (kind != 'asset') {
       change(() => blocks.add(
           {'Kind': kind, 'Text': kind == 'table' ? '\t\n\t' : '', 'URL': ''}));
@@ -1011,6 +1103,93 @@ class _EditorState extends State<Editor> {
       if (mounted) setState(() => error = errorText(e));
     } finally {
       if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> addDatabaseEmbed() async {
+    try {
+      final dbs = (await widget.api.call('GET', 'databases') as List)
+          .cast<Json>()
+          .where((db) =>
+              db['Public'] == true &&
+              ((db['PublicTables'] as List?)?.isNotEmpty ?? false))
+          .toList();
+      if (dbs.isEmpty) throw StateError('请先在数据库共享设置中公开数据库和至少一张表');
+      Json selectedDb = dbs.first;
+      String? selectedTable =
+          (selectedDb['PublicTables'] as List).first as String;
+      final selected = await showDialog<Json>(
+        context: context,
+        builder: (context) =>
+            StatefulBuilder(builder: (context, setDialogState) {
+          List<Json> tablesOf(Json db) => (db['Tables'] as List)
+              .cast<Json>()
+              .where(
+                  (table) => (db['PublicTables'] as List).contains(table['ID']))
+              .toList();
+          final available = tablesOf(selectedDb);
+          if (available.isNotEmpty &&
+              !available.any((table) => table['ID'] == selectedTable)) {
+            selectedTable = available.first['ID'] as String;
+          }
+          return AlertDialog(
+            title: const Text('插入共享数据表'),
+            content: Column(mainAxisSize: MainAxisSize.min, children: [
+              DropdownButtonFormField<Json>(
+                initialValue: selectedDb,
+                decoration: const InputDecoration(labelText: '数据库'),
+                items: dbs
+                    .map((db) => DropdownMenuItem(
+                        value: db, child: Text(db['Name'] as String)))
+                    .toList(),
+                onChanged: (db) => setDialogState(() {
+                  if (db != null) {
+                    selectedDb = db;
+                    final nextTables = tablesOf(db);
+                    selectedTable = nextTables.isEmpty
+                        ? null
+                        : nextTables.first['ID'] as String;
+                  }
+                }),
+              ),
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                initialValue: selectedTable,
+                decoration: const InputDecoration(labelText: '公开数据表'),
+                items: available
+                    .map((table) => DropdownMenuItem(
+                        value: table['ID'] as String,
+                        child: Text(table['Name'] as String)))
+                    .toList(),
+                onChanged: (id) => setDialogState(() => selectedTable = id),
+              ),
+            ]),
+            actions: [
+              TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('取消')),
+              FilledButton(
+                  onPressed: selectedTable == null
+                      ? null
+                      : () => Navigator.pop(context,
+                          {'Slug': selectedDb['Slug'], 'Table': selectedTable}),
+                  child: const Text('插入'))
+            ],
+          );
+        }),
+      );
+      if (!mounted || selected == null) return;
+      blocks.add({
+        'Kind': 'database',
+        'Text': selected['Slug'],
+        'URL': selected['Table']
+      });
+      final text = blocksToMarkdown(blocks);
+      markdownController.value = TextEditingValue(
+          text: text, selection: TextSelection.collapsed(offset: text.length));
+      change(() {});
+    } catch (e) {
+      if (mounted) setState(() => error = errorText(e));
     }
   }
 
@@ -1189,6 +1368,49 @@ class _EditorState extends State<Editor> {
                     initialValue: draft['Color'] as String,
                     decoration: const InputDecoration(labelText: '主题色'),
                     onChanged: (v) => change(() => draft['Color'] = v)),
+                if (!isBlog && !isKnowledge) ...[
+                  const Divider(height: 24),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    value:
+                        (draft['HomePageMode'] as String? ?? 'home') == 'home',
+                    title: const Text('启用传统 VitePress 首页'),
+                    subtitle: const Text('关闭后，首页按普通文档页面展示。'),
+                    onChanged: (enabled) => change(() =>
+                        draft['HomePageMode'] = enabled ? 'home' : 'docs'),
+                  ),
+                  if ((draft['HomePageMode'] as String? ?? 'home') ==
+                      'home') ...[
+                    TextFormField(
+                        initialValue: draft['HomeHeroName'] as String? ?? '',
+                        decoration: const InputDecoration(labelText: '首页主标题'),
+                        onChanged: (v) =>
+                            change(() => draft['HomeHeroName'] = v)),
+                    TextFormField(
+                        initialValue: draft['HomeHeroText'] as String? ?? '',
+                        decoration: const InputDecoration(labelText: '首页标语'),
+                        onChanged: (v) =>
+                            change(() => draft['HomeHeroText'] = v)),
+                    TextFormField(
+                        initialValue: draft['HomeHeroTagline'] as String? ?? '',
+                        maxLines: 2,
+                        decoration: const InputDecoration(labelText: '首页简介文案'),
+                        onChanged: (v) =>
+                            change(() => draft['HomeHeroTagline'] = v)),
+                    TextFormField(
+                        initialValue: draft['HomeActionText'] as String? ?? '',
+                        decoration:
+                            const InputDecoration(labelText: '首页按钮文案（可选）'),
+                        onChanged: (v) =>
+                            change(() => draft['HomeActionText'] = v)),
+                    TextFormField(
+                        initialValue: draft['HomeActionLink'] as String? ?? '',
+                        decoration: const InputDecoration(
+                            labelText: '按钮链接（站内路径或 HTTPS）'),
+                        onChanged: (v) =>
+                            change(() => draft['HomeActionLink'] = v)),
+                  ],
+                ],
                 if (isBlog)
                   Padding(
                       padding: const EdgeInsets.only(top: 12),
@@ -1547,4 +1769,3 @@ class _EditorState extends State<Editor> {
         ),
       );
 }
-

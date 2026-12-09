@@ -45,6 +45,11 @@ type DBRecord struct {
 	CreatedAt, UpdatedAt time.Time
 }
 
+type MySQLCredential struct {
+	Username, Owner, DatabaseID, PasswordEncrypted string
+	CreatedAt                                      time.Time
+}
+
 func dbToken() string { return token()[:20] }
 func dbOwner(s *State, actor, id string) (UserDatabase, bool) {
 	d, ok := s.Databases[actor][id]
@@ -369,6 +374,53 @@ func (a *App) databaseAPI(w http.ResponseWriter, r *http.Request, s *State, acto
 		s.Databases[actor][d.ID] = d
 		*out = d
 		return true, nil
+	}
+	if len(parts) == 3 && parts[2] == "remote-access" {
+		if !workspaceAllows(s, actor, d.WorkspaceID, "read") {
+			return true, bad(403, "没有访问权限")
+		}
+		account := s.Accounts[findAccountEmail(s, actor)]
+		if account.MembershipTier != "member" || (!account.MembershipUntil.IsZero() && !account.MembershipUntil.After(now)) {
+			return true, bad(403, "MySQL 远程直连仅对有效会员开放")
+		}
+		switch r.Method {
+		case "GET":
+			list := []map[string]any{}
+			for _, c := range s.MySQLCredentials {
+				if c.Owner == actor && c.DatabaseID == d.ID {
+					list = append(list, map[string]any{"Username": c.Username, "Database": d.Slug, "CreatedAt": c.CreatedAt})
+				}
+			}
+			*out = map[string]any{"Host": env("DIANHUI_MYSQL_PUBLIC_HOST", "dianhui.linjade.com"), "Port": env("DIANHUI_MYSQL_PUBLIC_PORT", "3307"), "TLS": true, "Credentials": list}
+			return true, nil
+		case "POST":
+			if !accountHasRemoteMySQL(account, now) {
+				return true, bad(403, "当前会员方案未开放 MySQL 远程连接")
+			}
+			for username, c := range s.MySQLCredentials {
+				if c.Owner == actor && c.DatabaseID == d.ID {
+					delete(s.MySQLCredentials, username)
+				}
+			}
+			username, secret := "dh_"+token()[:16], token()
+			sealed, err := a.sealSecret(secret)
+			if err != nil {
+				return true, bad(500, "凭据加密失败")
+			}
+			s.MySQLCredentials[username] = MySQLCredential{Username: username, Owner: actor, DatabaseID: d.ID, PasswordEncrypted: sealed, CreatedAt: now}
+			*out = map[string]any{"Host": env("DIANHUI_MYSQL_PUBLIC_HOST", "dianhui.linjade.com"), "Port": env("DIANHUI_MYSQL_PUBLIC_PORT", "3307"), "Database": d.Slug, "Username": username, "Password": secret, "TLS": true}
+			return true, nil
+		case "DELETE":
+			for username, c := range s.MySQLCredentials {
+				if c.Owner == actor && c.DatabaseID == d.ID {
+					delete(s.MySQLCredentials, username)
+				}
+			}
+			*out = map[string]bool{"Revoked": true}
+			return true, nil
+		default:
+			return true, bad(405, "不支持的请求方法")
+		}
 	}
 	if len(parts) < 3 || parts[2] != "tables" {
 		return true, bad(404, "接口不存在")
@@ -764,6 +816,59 @@ func (a *App) publicDatabase(w http.ResponseWriter, r *http.Request, owner, slug
 		return
 	}
 	publicDatabaseRender(w, d, tables, selected, q, current, rows)
+}
+
+// publicDatabaseFeed exposes only rows from a table explicitly enabled for
+// public sharing. It is designed for blog embeds, so it always reflects the
+// latest saved records rather than the static-site build snapshot.
+func (a *App) publicDatabaseFeed(w http.ResponseWriter, r *http.Request, owner, slug, tableID string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var result any
+	err := a.view(r.Context(), func(s *State) error {
+		if blocked, _ := accountRestriction(s, owner, "databases"); blocked {
+			return bad(http.StatusNotFound, "not found")
+		}
+		for _, db := range s.Databases[owner] {
+			if db.Slug != slug || !db.Public {
+				continue
+			}
+			allowed := false
+			for _, id := range db.PublicTables {
+				if id == tableID {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				break
+			}
+			for _, table := range db.Tables {
+				if table.ID == tableID {
+					rows := table.Rows
+					if len(rows) > 500 {
+						rows = rows[:500]
+					}
+					result = map[string]any{"Database": db.Name, "Table": table.Name, "Fields": table.Fields, "Records": rows}
+					return nil
+				}
+			}
+		}
+		return bad(http.StatusNotFound, "not found")
+	})
+	if err != nil || result == nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.Method == http.MethodHead {
+		return
+	}
+	_ = json.NewEncoder(w).Encode(result)
 }
 func publicDatabaseRender(w io.Writer, d UserDatabase, tables []DBTable, selected, q string, t *DBTable, rows []DBRecord) {
 	type viewrow map[string]string

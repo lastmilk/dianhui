@@ -120,4 +120,3 @@ func appBaseURL() string {
 func gitPasswordMatches(input string, credential GitCredential) bool {
 	return subtle.ConstantTimeCompare([]byte(password(input, credential.Salt)), []byte(credential.Hash)) == 1
 }
-

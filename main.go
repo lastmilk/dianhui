@@ -41,6 +41,12 @@ type Draft struct {
 	Title, Description, Color, Banner string
 	Pages                             []Page
 	Theme                             string
+	HomePageMode                      string
+	HomeHeroName                      string
+	HomeHeroText                      string
+	HomeHeroTagline                   string
+	HomeActionText                    string
+	HomeActionLink                    string
 }
 type Document struct {
 	ID, Slug                 string
@@ -68,6 +74,7 @@ type HistoryRevision struct {
 }
 type Account struct {
 	Username, Salt, Password         string
+	Phone                            string
 	MembershipTier, MembershipPlanID string
 	MembershipUntil                  time.Time
 	Banned, Deleted                  bool
@@ -101,21 +108,32 @@ type State struct {
 	ProjectRoles          map[string]map[string]string
 	Histories             map[string][]HistoryRevision
 	Databases             map[string]map[string]UserDatabase
+	MySQLCredentials      map[string]MySQLCredential
+	StaticSites           map[string]map[string]StaticSite
 	MembershipPlans       []MembershipPlan
 	PaymentOrders         map[string]MembershipOrder
 	WeChat                WeChatConfig
+	SecurityIntegrations  SecurityIntegrationsConfig
 	AdminAuth             AdminCredential
 	AdminSessions         map[string]Session
 	MembershipInitialized bool
 	CustomDomains         map[string]CustomDomain
+	WorkspaceAppearance   map[string]WorkspaceAppearance
 	Queue                 []Job
 	Running               *Job
 }
 type App struct {
 	DB                  *sql.DB
 	Root, Domain, Image string
+	StaticFileMu        sync.Mutex
+	StaticPHPMu         sync.Mutex
+	StaticPHPActive     int
+	StaticPHPByOwner    map[string]int
+	StaticPHPRequests   map[string][]time.Time
 	AdminAttemptMu      sync.Mutex
 	AdminAttempts       map[string]adminAttempt
+	SMSAttemptMu        sync.Mutex
+	SMSAttempts         map[string]time.Time
 }
 type Problem struct {
 	Code   int
@@ -217,28 +235,57 @@ func sessionKey(r *http.Request) string {
 func (a *App) login(w http.ResponseWriter, r *http.Request, register bool) error {
 	var in struct {
 		Email, Username, Password, Invite string
+		Phone, SMSCode                    string
+		Captcha                           GeeTestResult
 		Mobile                            bool
 	}
 	if err := decode(w, r, &in); err != nil {
 		return err
 	}
+	settings, err := a.securityIntegrationSettings(r.Context())
+	if err != nil {
+		return bad(500, "安全服务配置读取失败")
+	}
 	in.Email = email(in.Email)
 	if in.Email == "" || len(in.Password) < 12 || len(in.Password) > 128 {
 		return bad(400, "请输入有效邮箱及 12–128 字节的密码")
+	}
+	if err := verifyGeeTest(r.Context(), in.Captcha, settings.GeeTest); err != nil {
+		return err
+	}
+	if register {
+		if settings.SMS.Enabled && !settings.SMS.Ready() {
+			return bad(503, "短信服务配置不完整，请联系管理员")
+		}
+		if settings.SMS.Enabled {
+			if !phonePattern.MatchString(in.Phone) {
+				return bad(400, "请输入有效的中国大陆手机号")
+			}
+			if err := verifyAliyunSMS(in.Phone, in.SMSCode, settings.SMS); err != nil {
+				return err
+			}
+		}
 	}
 	if register && !validSlug(in.Username) {
 		return bad(400, "用户名格式无效")
 	}
 	value := token()
 	var username string
-	err := a.update(r.Context(), func(s *State) error {
+	err = a.update(r.Context(), func(s *State) error {
 		user := s.Accounts[in.Email]
 		if register {
 			if user.Username != "" || s.Documents[in.Username] != nil {
 				return bad(409, "邮箱或用户名已使用")
 			}
+			if in.Phone != "" {
+				for _, existing := range s.Accounts {
+					if existing.Phone == in.Phone {
+						return bad(409, "手机号已绑定其他账户")
+					}
+				}
+			}
 			salt := token()
-			user = Account{Username: in.Username, Salt: salt, Password: password(in.Password, salt), PublicRegistration: true, MembershipTier: "free"}
+			user = Account{Username: in.Username, Phone: in.Phone, Salt: salt, Password: password(in.Password, salt), PublicRegistration: true, MembershipTier: "free"}
 			s.Accounts[in.Email] = user
 			s.Documents[user.Username] = map[string]Document{}
 			addNotice(s, user.Username, "git_security", "Git 源码访问默认兼容邮箱前缀与账户密码，并拥有完整权限。请尽快在个人中心创建专用 Git 账户并按项目配置权限。")
@@ -287,6 +334,64 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) error {
 	if r.Method == "POST" && path == "wechat/notify" {
 		return a.wechatNotify(w, r)
 	}
+	if r.Method == "GET" && path == "captcha/config" {
+		settings, err := a.securityIntegrationSettings(r.Context())
+		if err != nil {
+			return bad(500, "安全服务配置读取失败")
+		}
+		geeTest := settings.GeeTest
+		if geeTest.Enabled {
+			if geeTest.CaptchaID == "" || geeTest.CaptchaKey == "" {
+				return bad(503, "极验配置不完整，请联系管理员")
+			}
+		}
+		if settings.SMS.Enabled && !settings.SMS.Ready() {
+			return bad(503, "短信服务配置不完整，请联系管理员")
+		}
+		reply(w, 200, map[string]any{"GeeTestRequired": geeTest.Enabled, "CaptchaID": geeTest.CaptchaID, "SMSRegistrationRequired": settings.SMS.Enabled})
+		return nil
+	}
+	// Session discovery is intentionally anonymous-safe so first-time visitors
+	// do not generate a noisy 401 while the app decides whether to show sign-in.
+	if r.Method == "GET" && path == "session" {
+		key := sessionKey(r)
+		var username string
+		if key != "" {
+			_ = a.view(r.Context(), func(s *State) error {
+				sess := s.Sessions[key]
+				if sess.User != "" && time.Now().Before(sess.Expires) {
+					username = sess.User
+				}
+				return nil
+			})
+		}
+		reply(w, http.StatusOK, map[string]any{"Authenticated": username != "", "Username": username})
+		return nil
+	}
+	if r.Method == "POST" && path == "sms/send" {
+		var in struct {
+			Phone   string        `json:"Phone"`
+			Captcha GeeTestResult `json:"Captcha"`
+		}
+		if err := decode(w, r, &in); err != nil {
+			return err
+		}
+		if !phonePattern.MatchString(in.Phone) {
+			return bad(400, "请输入有效的中国大陆手机号")
+		}
+		settings, err := a.securityIntegrationSettings(r.Context())
+		if err != nil {
+			return bad(500, "安全服务配置读取失败")
+		}
+		if err := verifyGeeTest(r.Context(), in.Captcha, settings.GeeTest); err != nil {
+			return err
+		}
+		if err := a.sendRegistrationSMS(in.Phone, settings.SMS); err != nil {
+			return err
+		}
+		reply(w, 200, map[string]bool{"Sent": true})
+		return nil
+	}
 	if strings.HasPrefix(path, "admin/") {
 		return a.adminHTTP(w, r, path)
 	}
@@ -296,6 +401,23 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) error {
 	key := sessionKey(r)
 	if key == "" {
 		return bad(401, "请登录")
+	}
+	if path == "static-sites" || strings.HasPrefix(path, "static-sites/") {
+		var actor string
+		if err := a.view(r.Context(), func(s *State) error {
+			sess := s.Sessions[key]
+			if sess.User == "" || time.Now().After(sess.Expires) {
+				return bad(401, "请登录")
+			}
+			if blocked, reason := accountRestriction(s, sess.User, "publish"); blocked {
+				return bad(403, reason)
+			}
+			actor = sess.User
+			return nil
+		}); err != nil {
+			return err
+		}
+		return a.staticHostingAPI(w, r, actor, path)
 	}
 	if parts := strings.Split(path, "/"); len(parts) >= 3 && parts[0] == "documents" {
 		owner, slug, assetAt := "", "", -1
@@ -339,9 +461,24 @@ func (a *App) api(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		if handled, err := a.databaseAPI(w, r, s, sess.User, path, &out); handled {
-			return err
+			if err != nil {
+				return err
+			}
+			if r.Method != "GET" && r.Method != "DELETE" {
+				used, quotaErr := accountUsage(a, r.Context(), sess.User, s.Documents[sess.User], s.Histories, s.Databases)
+				if quotaErr != nil {
+					return quotaErr
+				}
+				if used > s.accountQuotaBytes(sess.User) {
+					return bad(413, "账户存储空间已达上限，请删除不再使用的站点、数据库或文件")
+				}
+			}
+			return nil
 		}
 		if handled, err := a.membershipAPI(w, r, s, sess.User, path, &out); handled {
+			return err
+		}
+		if handled, err := a.workspaceAppearanceAPI(w, r, s, sess.User, path, &out); handled {
 			return err
 		}
 		if handled, err := a.historyAPI(w, r, s, sess.User, path, &out); handled {
@@ -830,7 +967,7 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var customSlug string
 	if !ok {
 		_ = a.view(r.Context(), func(s *State) error {
-			if binding, exists := s.CustomDomains[host]; exists && binding.Status == "active" {
+			if binding, exists := s.CustomDomains[host]; exists && (binding.Status == "active" || binding.Status == "dns_verified_tls_pending") {
 				owner, customSlug, custom = binding.Owner, binding.Slug, true
 			}
 			return nil
@@ -871,6 +1008,30 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.publicDatabase(w, r, owner, shareSlug)
 		return
 	}
+	if ok && validSlug(owner) && strings.HasPrefix(r.URL.Path, "/_dianhui/data/") {
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/_dianhui/data/"), "/")
+		if len(parts) != 2 || !validSlug(parts[0]) || !strings.HasSuffix(parts[1], ".json") {
+			http.NotFound(w, r)
+			return
+		}
+		tableID := strings.TrimSuffix(parts[1], ".json")
+		if tableID == "" || len(tableID) > 64 {
+			http.NotFound(w, r)
+			return
+		}
+		a.publicDatabaseFeed(w, r, owner, parts[0], tableID)
+		return
+	}
+	if ok && validSlug(owner) && strings.HasPrefix(r.URL.Path, "/_sites/") {
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/_sites/"), "/")
+		if len(parts) < 1 || !validSlug(parts[0]) {
+			http.NotFound(w, r)
+			return
+		}
+		if a.serveStaticSite(w, r, owner, parts[0]) {
+			return
+		}
+	}
 	prefix, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
 	blog := r.URL.Path == "/" || prefix == blogSlug || blogPaths[prefix]
 	if custom {
@@ -882,6 +1043,14 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok || !validSlug(owner) || (!blog && !validSlug(prefix)) || (r.Method != "GET" && r.Method != "HEAD") {
 		http.NotFound(w, r)
 		return
+	}
+	if blog {
+		blocked := false
+		_ = a.view(r.Context(), func(s *State) error { blocked, _ = accountRestriction(s, owner, blogSlug); return nil })
+		if blocked {
+			http.NotFound(w, r)
+			return
+		}
 	}
 	if r.URL.Path != "/" && filepath.ToSlash(filepath.Clean(r.URL.Path)) != strings.TrimSuffix(r.URL.Path, "/") {
 		http.NotFound(w, r)
@@ -980,6 +1149,13 @@ func main() {
 		log.Fatal(err)
 	}
 	go a.worker()
+	if listen := strings.TrimSpace(os.Getenv("DIANHUI_MYSQL_LISTEN")); listen != "" {
+		go func() {
+			if err := a.serveMySQL(listen, env("DIANHUI_MYSQL_TLS_CERT", ""), env("DIANHUI_MYSQL_TLS_KEY", "")); err != nil {
+				log.Printf("MySQL gateway stopped: %v", err)
+			}
+		}()
+	}
 	server := &http.Server{Addr: env("DIANHUI_LISTEN", "127.0.0.1:8080"), Handler: a, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	log.Fatal(server.ListenAndServe())
 }

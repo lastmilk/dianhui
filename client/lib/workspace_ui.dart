@@ -509,10 +509,17 @@ class _PersonalCenterState extends State<PersonalCenter> {
   Json git = {};
   Json mcp = {};
   Json membership = {};
+  Json appearance = {};
   List<Json> customDomains = [];
   List<Json> documents = [];
   List<Json> notices = [];
   final scopes = <String, bool>{};
+  final accentController = TextEditingController(text: '#3454d1');
+  final backgroundController = TextEditingController();
+  final brandController = TextEditingController(text: '点汇工作台');
+  final welcomeController = TextEditingController(text: '编写、管理和发布你的内容');
+  final navigationController = TextEditingController(text: '项目空间');
+  double uiOpacity = 0.92;
   bool busy = true;
   String? error;
   String? oneTimeSecret;
@@ -521,6 +528,20 @@ class _PersonalCenterState extends State<PersonalCenter> {
   void initState() {
     super.initState();
     load();
+  }
+
+  @override
+  void dispose() {
+    for (final controller in [
+      accentController,
+      backgroundController,
+      brandController,
+      welcomeController,
+      navigationController
+    ]) {
+      controller.dispose();
+    }
+    super.dispose();
   }
 
   Future<void> load() async {
@@ -533,6 +554,17 @@ class _PersonalCenterState extends State<PersonalCenter> {
       git = await widget.api.call('GET', 'git/credentials') as Json;
       mcp = await widget.api.call('GET', 'mcp/token') as Json;
       membership = await widget.api.call('GET', 'membership') as Json;
+      if (membership['Active'] == true) {
+        appearance = await widget.api.call('GET', 'me/ui') as Json;
+        accentController.text = appearance['Accent'] as String? ?? '#3454d1';
+        backgroundController.text = appearance['Background'] as String? ?? '';
+        brandController.text = appearance['Brand'] as String? ?? '点汇工作台';
+        welcomeController.text =
+            appearance['Welcome'] as String? ?? '编写、管理和发布你的内容';
+        navigationController.text =
+            appearance['Navigation'] as String? ?? '项目空间';
+        uiOpacity = (appearance['Opacity'] as num?)?.toDouble() ?? 0.92;
+      }
       try {
         customDomains =
             ((await widget.api.call('GET', 'custom-domains') as List?) ?? [])
@@ -686,6 +718,62 @@ class _PersonalCenterState extends State<PersonalCenter> {
     }
   }
 
+  Future<void> saveAppearance() async {
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    try {
+      appearance = await widget.api.call('PUT', 'me/ui', {
+        'Accent': accentController.text.trim(),
+        'Background': backgroundController.text.trim(),
+        'Opacity': uiOpacity,
+        'Brand': brandController.text.trim(),
+        'Welcome': welcomeController.text.trim(),
+        'Navigation': navigationController.text.trim(),
+      }) as Json;
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('会员界面设置已保存，返回工作台后生效')),
+        );
+      }
+    } catch (e) {
+      error = errorText(e);
+    }
+    if (mounted) setState(() => busy = false);
+  }
+
+  Widget appearanceTab() =>
+      ListView(padding: const EdgeInsets.all(20), children: [
+        const Text('专业版会员可自定义工作台主题色、背景图、内容透明度和常用文案。修改仅影响你的工作台。'),
+        const SizedBox(height: 18),
+        LabeledInput(label: '主题色（HEX）', controller: accentController),
+        LabeledInput(
+            label: '背景图片 HTTPS 地址（可留空）', controller: backgroundController),
+        LabeledInput(label: '工作台名称', controller: brandController),
+        LabeledInput(label: '欢迎文案', controller: welcomeController),
+        LabeledInput(label: '侧栏标题', controller: navigationController),
+        Row(children: [
+          const Text('界面透明度'),
+          Expanded(
+            child: Slider(
+              value: uiOpacity.clamp(0.68, 1),
+              min: 0.68,
+              max: 1,
+              divisions: 16,
+              label: '${(uiOpacity * 100).round()}%',
+              onChanged: (value) => setState(() => uiOpacity = value),
+            ),
+          ),
+          Text('${(uiOpacity * 100).round()}%'),
+        ]),
+        FilledButton.icon(
+          onPressed: busy ? null : saveAppearance,
+          icon: const Icon(Icons.palette_outlined),
+          label: const Text('保存工作台外观'),
+        ),
+      ]);
+
   Future<void> verifyCustomDomain(Json item) async {
     try {
       await widget.api.call('POST',
@@ -711,7 +799,7 @@ class _PersonalCenterState extends State<PersonalCenter> {
                   subtitle: Text(
                       'CNAME → ${item['VerificationTarget']} · ${item['Status']} · 站点 ${item['Slug']}'),
                   trailing: Wrap(spacing: 4, children: [
-                    if (item['Status'] != 'active')
+                    if (item['Status'] != 'dns_verified_tls_pending')
                       IconButton(
                           tooltip: '验证 DNS',
                           onPressed: () => verifyCustomDomain(item),
@@ -873,14 +961,15 @@ class _PersonalCenterState extends State<PersonalCenter> {
                     subtitle: const Text('账户与安全设置')),
                 Expanded(
                     child: DefaultTabController(
-                        length: 5,
+                        length: membership['Active'] == true ? 6 : 5,
                         child: Column(children: [
-                          const TabBar(tabs: [
+                          TabBar(tabs: [
                             Tab(text: '会员中心'),
                             Tab(text: '通知与配额'),
                             Tab(text: 'Git 源码'),
                             Tab(text: 'MCP / AI'),
-                            Tab(text: '自定义域名')
+                            Tab(text: '自定义域名'),
+                            if (membership['Active'] == true) Tab(text: '界面定制'),
                           ]),
                           Expanded(
                               child: TabBarView(children: [
@@ -888,7 +977,8 @@ class _PersonalCenterState extends State<PersonalCenter> {
                             noticesTab(),
                             gitTab(),
                             mcpTab(),
-                            domainsTab()
+                            domainsTab(),
+                            if (membership['Active'] == true) appearanceTab(),
                           ]))
                         ]))),
               ]),
@@ -1002,92 +1092,141 @@ class WorkspaceView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (state.user == null) return signIn(context);
+    final rawAccent = (state.appearance['Accent'] as String? ?? '#3454d1')
+        .replaceFirst('#', '');
+    final accent =
+        Color(0xff000000 | (int.tryParse(rawAccent, radix: 16) ?? 0x3454d1));
     return LayoutBuilder(
       builder: (context, bounds) {
         final wide = bounds.maxWidth >= 940;
-        return Scaffold(
-          appBar: AppBar(
-            title: const Text('点汇工作台',
-                style: TextStyle(fontWeight: FontWeight.w700)),
-            actions: [
-              PopupMenuButton<String>(
-                tooltip: '切换工作区',
-                icon: const Icon(Icons.business_outlined),
-                onSelected: state.setWorkspace,
-                itemBuilder: (_) => [
-                  for (final ws in state.workspaces)
-                    PopupMenuItem(
-                        value: ws['ID'] as String,
-                        child: Text(ws['Name'] as String))
+        return Theme(
+          data: Theme.of(context).copyWith(
+            colorScheme:
+                Theme.of(context).colorScheme.copyWith(primary: accent),
+          ),
+          child: Scaffold(
+            backgroundColor: state.isPremium &&
+                    (state.appearance['Background'] as String? ?? '').isNotEmpty
+                ? Colors.transparent
+                : null,
+            appBar: AppBar(
+              title: Text(
+                  state.isPremium
+                      ? (state.appearance['Brand'] as String? ?? '点汇工作台')
+                      : '点汇工作台',
+                  style: const TextStyle(fontWeight: FontWeight.w700)),
+              actions: [
+                PopupMenuButton<String>(
+                  tooltip: '切换工作区',
+                  icon: const Icon(Icons.business_outlined),
+                  onSelected: state.setWorkspace,
+                  itemBuilder: (_) => [
+                    for (final ws in state.workspaces)
+                      PopupMenuItem(
+                          value: ws['ID'] as String,
+                          child: Text(ws['Name'] as String))
+                  ],
+                ),
+                IconButton(
+                    tooltip: '团队与访问控制',
+                    onPressed: state.openWorkspaces,
+                    icon: const Icon(Icons.groups_outlined)),
+                IconButton(
+                    tooltip: '使用指南',
+                    onPressed: state.openGuide,
+                    icon: const Icon(Icons.help_outline)),
+                IconButton(
+                  tooltip: '个人中心',
+                  onPressed: state.openPersonalCenter,
+                  icon: const Icon(Icons.account_circle_outlined),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  child: PopupMenuButton<bool>(
+                    tooltip: '账户设置',
+                    onSelected: state.endSession,
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(value: false, child: Text('退出登录')),
+                      PopupMenuItem(value: true, child: Text('删除账户')),
+                    ],
+                    child: td.TTag(state.user!, variant: td.TTagVariant.light),
+                  ),
+                ),
+              ],
+            ),
+            body: Stack(fit: StackFit.expand, children: [
+              if (state.isPremium &&
+                  (state.appearance['Background'] as String? ?? '').isNotEmpty)
+                Image.network(state.appearance['Background'] as String,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) =>
+                        const ColoredBox(color: Color(0xffeef2f8))),
+              if (state.isPremium &&
+                  (state.appearance['Background'] as String? ?? '').isNotEmpty)
+                ColoredBox(
+                    color: Colors.white.withValues(
+                        alpha: (state.appearance['Opacity'] as num? ?? 0.92)
+                                .toDouble() *
+                            0.45)),
+              Row(
+                children: [
+                  if (wide)
+                    Container(
+                      width: 210,
+                      color: state.isPremium
+                          ? Colors.white.withValues(
+                              alpha:
+                                  (state.appearance['Opacity'] as num? ?? 0.92)
+                                      .toDouble())
+                          : Colors.white,
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (state.isPremium)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 14),
+                              child: Text(
+                                  state.appearance['Navigation'] as String? ??
+                                      '项目空间',
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .titleSmall
+                                      ?.copyWith(fontWeight: FontWeight.w700)),
+                            ),
+                          for (var i = 0; i < labels.length; i++)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: navigation(i),
+                            ),
+                        ],
+                      ),
+                    ),
+                  Expanded(
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 1200),
+                        child: projects(context, wide),
+                      ),
+                    ),
+                  ),
                 ],
               ),
-              IconButton(
-                  tooltip: '团队与访问控制',
-                  onPressed: state.openWorkspaces,
-                  icon: const Icon(Icons.groups_outlined)),
-              IconButton(
-                  tooltip: '使用指南',
-                  onPressed: state.openGuide,
-                  icon: const Icon(Icons.help_outline)),
-              IconButton(
-                tooltip: '个人中心',
-                onPressed: state.openPersonalCenter,
-                icon: const Icon(Icons.account_circle_outlined),
-              ),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-                child: PopupMenuButton<bool>(
-                  tooltip: '账户设置',
-                  onSelected: state.endSession,
-                  itemBuilder: (_) => const [
-                    PopupMenuItem(value: false, child: Text('退出登录')),
-                    PopupMenuItem(value: true, child: Text('删除账户')),
-                  ],
-                  child: td.TTag(state.user!, variant: td.TTagVariant.light),
-                ),
-              ),
-            ],
-          ),
-          body: Row(
-            children: [
-              if (wide)
-                Container(
-                  width: 210,
-                  color: Colors.white,
-                  padding: const EdgeInsets.all(16),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      for (var i = 0; i < labels.length; i++)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 8),
-                          child: navigation(i),
-                        ),
-                    ],
-                  ),
-                ),
-              Expanded(
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 1200),
-                    child: projects(context, wide),
-                  ),
-                ),
-              ),
-            ],
+            ]),
           ),
         );
       },
     );
   }
 
-  static const labels = ['全部内容', '文档站', '个人博客', '知识库', '数据库'];
+  static const labels = ['全部内容', '文档站', '个人博客', '知识库', '数据库', '静态托管'];
   static const icons = [
     Icons.space_dashboard_outlined,
     Icons.description_outlined,
     Icons.auto_stories_outlined,
     Icons.library_books_outlined,
     Icons.table_chart_outlined,
+    Icons.web_asset_outlined,
   ];
 
   Widget navigation(int i) => td.TButton(
@@ -1179,6 +1318,38 @@ class WorkspaceView extends StatelessWidget {
                                     LabeledInput(
                                         label: '用户名',
                                         controller: state.username),
+                                    if (state.authConfig[
+                                            'SMSRegistrationRequired'] ==
+                                        true) ...[
+                                      LabeledInput(
+                                          label: '中国大陆手机号',
+                                          controller: state.phone,
+                                          inputType: TextInputType.phone),
+                                      Row(
+                                        children: [
+                                          Expanded(
+                                            child: LabeledInput(
+                                                label: '短信验证码',
+                                                controller: state.smsCode,
+                                                inputType:
+                                                    TextInputType.number),
+                                          ),
+                                          const SizedBox(width: 10),
+                                          Padding(
+                                            padding:
+                                                const EdgeInsets.only(top: 8),
+                                            child: td.TButton(
+                                              variant:
+                                                  td.TButtonVariant.outline,
+                                              onPressed: state.busy
+                                                  ? null
+                                                  : state.sendRegistrationCode,
+                                              child: const Text('发送验证码'),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ],
                                     const Padding(
                                       padding: EdgeInsets.only(bottom: 16),
                                       child: Text(
@@ -1220,6 +1391,8 @@ class WorkspaceView extends StatelessWidget {
     if (state.selection == 4)
       return DatabaseManager(
           api: state.api, username: state.user!, onChanged: state.refresh);
+    if (state.selection == 5)
+      return StaticHostingManager(api: state.api, username: state.user!);
     final list = state.documents.where((doc) => switch (state.selection) {
           1 => doc['Kind'] != 'blog' &&
               doc['Kind'] != 'knowledge' &&

@@ -29,6 +29,7 @@ const blogThemes = ['Mizuki', 'Fuwari', 'AstroPaper', 'AnZhiYU', 'PaperMod']
           <a href="#workflow">工作流程</a>
           <a href="#personal-blog">个人博客</a>
           <a href="#developer-tools">Git 与 AI</a>
+          <a href="#database-hosting">数据库与托管</a>
           <a href="#knowledge">知识库</a>
           <a href="#downloads">客户端下载</a>
           <a href="#help">新手指南</a>
@@ -44,7 +45,7 @@ const blogThemes = ['Mizuki', 'Fuwari', 'AstroPaper', 'AnZhiYU', 'PaperMod']
           <div class="intro">
             <p class="eyebrow"><span></span> 文档站与个人博客工作台</p>
             <h1>从第一行文档<br />到<span>公开上线</span></h1>
-            <p class="lead">为产品说明、团队手册和开发指南创建文档站，也可以经营自己的个人博客。在线编写、预览和发布，一处完成。</p>
+            <p class="lead">从图形化编写器到完整静态网站代码编辑，再到云端发布，一处完成。无需准备服务器；文档、知识库、博客与静态网页共用一个工作台。</p>
             <div class="actions">
               <n-button tag="a" type="primary" size="large" href="/app/">开始编写 <span aria-hidden="true">↗</span></n-button>
               <n-button tag="a" size="large" href="#workflow">查看工作流程</n-button>
@@ -129,17 +130,59 @@ const blogThemes = ['Mizuki', 'Fuwari', 'AstroPaper', 'AnZhiYU', 'PaperMod']
         </div>
       </section>
 
+      <section id="database-hosting" class="blog-section">
+        <div class="frame section">
+          <p class="eyebrow"><span></span> 数据与静态托管</p>
+          <h2>把数据连接到应用与个人网站</h2>
+          <p class="lead">可视化编辑静态网站源文件，直接在线开发和预览；会员还可启用受限 PHP 运行，复杂 PHP 环境可联系客服评估。</p>
+          <div class="cards">
+            <n-card class="info-card" :bordered="false">
+              <p class="card-label">MySQL 协议</p>
+              <h3>会员可远程连接自有数据库</h3>
+              <p>每个数据库单独生成与撤销凭据，使用 TLS 连接 dianhui.linjade.com:3307；账户只能访问已授权的数据。支持常用单表查询与数据增删改，不支持建表、关联查询和事务。</p>
+            </n-card>
+            <n-card class="info-card" :bordered="false">
+              <p class="card-label">博客数据嵌入</p>
+              <h3>共享表更新后自动刷新</h3>
+              <p>在博客编辑器插入已公开的数据表，访客加载页面时读取最新记录。嵌入只读，不会修改数据库。</p>
+            </n-card>
+            <n-card class="info-card" :bordered="false">
+              <p class="card-label">静态网页托管</p>
+              <h3>在线编辑或上传站点</h3>
+              <p>在代码工作区管理 HTML、CSS、JavaScript、图片与多级文件，即时保存并预览；也可以上传 ZIP。站点源码不对访客开放。</p>
+            </n-card>
+            <n-card class="info-card" :bordered="false">
+              <p class="card-label">会员 PHP</p>
+              <h3>在静态站中运行受限 PHP</h3>
+              <p>会员可为站点开启隔离执行的受限 PHP，禁用高风险函数并限制内存、时间与请求大小。完整 PHP 环境请联系客服。</p>
+            </n-card>
+          </div>
+          <n-button tag="a" type="primary" size="large" href="/app/" class="bottom-action">进入工作台配置数据库与静态托管 <span aria-hidden="true">↗</span></n-button>
+        </div>
+      </section>
+
       <section id="knowledge" class="blog-section">
         <div class="frame section">
           <p class="eyebrow"><span></span> 团队知识库</p>
-          <h2>把团队经验整理成可搜索的知识</h2>
+          <h2>用 XLog 把团队经验整理成知识花园</h2>
           <div class="cards">
-            <n-card class="info-card" :bordered="false"><h3>分类文章</h3><p>按分类组织知识条目，发布后支持站内搜索，适合团队手册、FAQ 与流程说明。</p></n-card>
+            <n-card class="info-card" :bordered="false"><h3>链接式知识网络</h3><p>知识库由 Go 语言 XLog 生成，支持标签、知识条目关系与只读静态发布，适合团队手册、FAQ 与流程说明。</p></n-card>
             <n-card class="info-card" :bordered="false"><h3>协作工作区</h3><p>个人项目与团队项目统一管理，可邀请成员并设置查看、编辑、发布和管理权限。</p></n-card>
-            <n-card class="info-card" :bordered="false"><h3>按工作区计量</h3><p>团队站点与文件空间计入工作区所有者的资源配额，成员共享同一项目空间。</p></n-card>
+            <n-card class="info-card" :bordered="false"><h3>传统 VitePress 首页</h3><p>文档站可配置 hero 标题、介绍与按钮，也可以关闭传统首页，直接进入文档内容。</p></n-card>
           </div>
           <n-button tag="a" type="primary" size="large" href="/app/" class="bottom-action">创建团队知识库 <span aria-hidden="true">↗</span></n-button>
         </div>
+      </section>
+
+      <section class="frame section">
+        <p class="eyebrow"><span></span> 专业版工作台</p>
+        <h2>为常用项目打造专属界面</h2>
+        <div class="cards">
+          <n-card class="info-card" :bordered="false"><h3>主题配色与背景</h3><p>有效会员可以设置工作台强调色、HTTPS 背景图和界面透明度，塑造适合自己的专业工作区。</p></n-card>
+          <n-card class="info-card" :bordered="false"><h3>自定义常用文案</h3><p>调整工作台名称、欢迎语和侧栏标题；普通账户继续使用简洁默认界面。</p></n-card>
+          <n-card class="info-card" :bordered="false"><h3>会员能力按需启用</h3><p>受限 PHP、专业工作台与现有会员权益在账户有效期内开放，完整运行环境可联系客服。</p></n-card>
+        </div>
+        <n-button tag="a" type="primary" size="large" href="/app/" class="bottom-action">进入工作台探索最新功能 <span aria-hidden="true">↗</span></n-button>
       </section>
 
       <section id="downloads" class="frame section">
@@ -179,7 +222,7 @@ const blogThemes = ['Mizuki', 'Fuwari', 'AstroPaper', 'AnZhiYU', 'PaperMod']
             <n-card class="info-card" :bordered="false">
               <h3>邀请码注册</h3>
               <p class="quota"><strong>不限</strong> 部署站点数</p>
-              <p>在注册表单中填写与你注册邮箱匹配的邀请码。</p>
+            <p>会员可使用专属工作台、PHP 和现有会员权益。</p>
             </n-card>
           </div>
           <n-button tag="a" type="primary" size="large" href="/app/" class="bottom-action">进入云端工作台 <span aria-hidden="true">↗</span></n-button>

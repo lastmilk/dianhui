@@ -137,6 +137,8 @@ class _DatabaseDetailState extends State<DatabaseDetail> {
   late Json db = widget.database;
   bool busy = true;
   String? error;
+  Json? mysqlCredentials;
+  Json? oneTimeMySQLSecret;
   Future<void> load() async {
     try {
       db = await widget.api.call('GET', 'databases/${db['ID']}') as Json;
@@ -417,6 +419,91 @@ class _DatabaseDetailState extends State<DatabaseDetail> {
                     ])));
   }
 
+  Future<void> mysqlAccess() async {
+    try {
+      mysqlCredentials = await widget.api
+          .call('GET', 'databases/${db['ID']}/remote-access') as Json;
+      if (!mounted) return;
+      await showDialog<void>(
+          context: context,
+          builder: (c) => StatefulBuilder(
+              builder: (c, setD) => AlertDialog(
+                      title: const Text('MySQL 远程直连'),
+                      content: SizedBox(
+                          width: 480,
+                          child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text(
+                                    '仅有效会员可用。连接使用 TLS；每个数据库单独授权，密码只在生成时显示一次。'),
+                                const SizedBox(height: 12),
+                                Text(
+                                    '地址：${mysqlCredentials?['Host']}:${mysqlCredentials?['Port']}'),
+                                Text('数据库：${db['Slug']}'),
+                                Text('TLS：必需'),
+                                for (final item
+                                    in (mysqlCredentials?['Credentials']
+                                            as List? ??
+                                        []))
+                                  Padding(
+                                      padding: const EdgeInsets.only(top: 8),
+                                      child: Text(
+                                          '用户名：${(item as Json)['Username']}')),
+                                if (oneTimeMySQLSecret != null) ...[
+                                  const Divider(),
+                                  const Text('请立即复制新密码，关闭后无法再次查看。'),
+                                  SelectableText(
+                                      '用户名：${oneTimeMySQLSecret!['Username']}'),
+                                  SelectableText(
+                                      '密码：${oneTimeMySQLSecret!['Password']}'),
+                                  SelectableText(
+                                      '主机：${oneTimeMySQLSecret!['Host']}  端口：${oneTimeMySQLSecret!['Port']}'),
+                                ],
+                              ])),
+                      actions: [
+                        TextButton(
+                            onPressed: () async {
+                              try {
+                                await widget.api.call('DELETE',
+                                    'databases/${db['ID']}/remote-access');
+                                oneTimeMySQLSecret = null;
+                                mysqlCredentials = await widget.api.call('GET',
+                                        'databases/${db['ID']}/remote-access')
+                                    as Json;
+                                setD(() {});
+                              } catch (e) {
+                                if (mounted)
+                                  setState(() => error = errorText(e));
+                              }
+                            },
+                            child: const Text('撤销所有凭据')),
+                        FilledButton(
+                            onPressed: () async {
+                              try {
+                                oneTimeMySQLSecret = await widget.api.call(
+                                        'POST',
+                                        'databases/${db['ID']}/remote-access')
+                                    as Json;
+                                mysqlCredentials = await widget.api.call('GET',
+                                        'databases/${db['ID']}/remote-access')
+                                    as Json;
+                                setD(() {});
+                              } catch (e) {
+                                if (mounted)
+                                  setState(() => error = errorText(e));
+                              }
+                            },
+                            child: const Text('生成/轮换密码')),
+                        TextButton(
+                            onPressed: () => Navigator.pop(c),
+                            child: const Text('关闭')),
+                      ])));
+    } catch (e) {
+      if (mounted) setState(() => error = errorText(e));
+    }
+  }
+
   Future<void> designTable(Json table) async {
     final name = TextEditingController(text: table['Name'] as String? ?? '');
     final fields = (table['Fields'] as List)
@@ -678,7 +765,11 @@ class _DatabaseDetailState extends State<DatabaseDetail> {
           OutlinedButton.icon(
               onPressed: sharing,
               icon: const Icon(Icons.share_outlined),
-              label: const Text('分享设置'))
+              label: const Text('分享设置')),
+          OutlinedButton.icon(
+              onPressed: mysqlAccess,
+              icon: const Icon(Icons.lan_outlined),
+              label: const Text('MySQL 远程连接'))
         ]),
         const SizedBox(height: 12),
         for (final t in (db['Tables'] as List? ?? []).cast<Json>())
@@ -919,7 +1010,7 @@ class _DatabaseTableViewState extends State<DatabaseTableView> {
   Widget build(BuildContext context) => Scaffold(
       appBar: AppBar(title: Text(table['Name']), actions: [
         IconButton(
-            tooltip: '表设计',
+            tooltip: '设计视图',
             onPressed: () async {
               await widget.onDesign(table);
               await load();
@@ -930,7 +1021,7 @@ class _DatabaseTableViewState extends State<DatabaseTableView> {
             onPressed: exportCsv,
             icon: const Icon(Icons.download_outlined)),
         IconButton(
-            tooltip: formView ? '数据表视图' : '记录表单视图',
+            tooltip: formView ? '切换到数据表视图' : '切换到记录表单视图',
             onPressed: () => setState(() => formView = !formView),
             icon: Icon(formView
                 ? Icons.table_chart_outlined
@@ -980,6 +1071,29 @@ class _DatabaseTableViewState extends State<DatabaseTableView> {
                       : null,
                   icon: const Icon(Icons.chevron_right))
             ])),
+        Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+            child: Row(children: [
+              ChoiceChip(
+                  selected: !formView,
+                  label: const Text('数据表视图'),
+                  avatar: const Icon(Icons.grid_on, size: 18),
+                  onSelected: (_) => setState(() => formView = false)),
+              const SizedBox(width: 8),
+              ChoiceChip(
+                  selected: formView,
+                  label: const Text('记录表单视图'),
+                  avatar: const Icon(Icons.view_agenda_outlined, size: 18),
+                  onSelected: (_) => setState(() => formView = true)),
+              const Spacer(),
+              TextButton.icon(
+                  onPressed: () async {
+                    await widget.onDesign(table);
+                    await load();
+                  },
+                  icon: const Icon(Icons.design_services_outlined),
+                  label: const Text('设计视图'))
+            ])),
         Expanded(
             child: formView
                 ? ListView(
@@ -1000,11 +1114,14 @@ class _DatabaseTableViewState extends State<DatabaseTableView> {
                     ], rows: [
                       for (final row in rows)
                         DataRow(cells: [
-                          ...fields.map((f) => DataCell(ConstrainedBox(
-                              constraints: const BoxConstraints(maxWidth: 220),
-                              child: Text(row['Values']?[f['ID']] ?? '',
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis)))),
+                          ...fields.map((f) => DataCell(
+                              ConstrainedBox(
+                                  constraints:
+                                      const BoxConstraints(maxWidth: 220),
+                                  child: Text(row['Values']?[f['ID']] ?? '',
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis)),
+                              onTap: () => addRow(row))),
                           DataCell(
                               Row(mainAxisSize: MainAxisSize.min, children: [
                             IconButton(

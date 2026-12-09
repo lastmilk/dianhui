@@ -23,6 +23,15 @@ func validateDraft(d Draft) error {
 	if err := validateBlogMetadata(d); err != nil {
 		return err
 	}
+	if d.HomePageMode != "" && d.HomePageMode != "home" && d.HomePageMode != "docs" {
+		return bad(400, "VitePress 首页模式无效")
+	}
+	if len(d.HomeHeroName) > 120 || len(d.HomeHeroText) > 180 || len(d.HomeHeroTagline) > 500 || len(d.HomeActionText) > 100 || len(d.HomeActionLink) > 300 {
+		return bad(400, "VitePress 首页文案长度超出限制")
+	}
+	if d.HomeActionLink != "" && !validHomeActionLink(d.HomeActionLink) {
+		return bad(400, "首页按钮链接必须是站内绝对路径或 HTTPS 地址")
+	}
 	if d.Banner != "" {
 		u, err := url.Parse(d.Banner)
 		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || len(d.Banner) > 2048 || strings.ContainsAny(d.Banner, "<>\\ \t\r\n") {
@@ -59,12 +68,32 @@ func validateDraft(d Draft) error {
 				if !assetID.MatchString(b.URL) {
 					return bad(400, "请先上传图片")
 				}
+			case "database":
+				if strings.TrimSpace(d.Theme) == "" || !validSlug(b.Text) || !regexp.MustCompile(`^[A-Za-z0-9_-]{4,64}$`).MatchString(b.URL) {
+					return bad(400, "数据库嵌入仅支持博客中的已共享数据表")
+				}
 			default:
 				return bad(400, "不支持的内容块")
 			}
 		}
 	}
 	return nil
+}
+
+func validHomeActionLink(value string) bool {
+	if strings.ContainsAny(value, "\\\r\n\t<>") || strings.HasPrefix(value, "//") {
+		return false
+	}
+	if strings.HasPrefix(value, "/") {
+		for _, segment := range strings.Split(value, "/") {
+			if segment == ".." {
+				return false
+			}
+		}
+		return true
+	}
+	u, err := url.Parse(value)
+	return err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil
 }
 
 func literal(s string) string {
@@ -82,7 +111,7 @@ func literal(s string) string {
 	return out.String()
 }
 
-var themeText = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\"", "&quot;", "'", "&#39;")
+var themeText = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\"", "&quot;", "'", "&#39;", "{", "&#123;", "}", "&#125;")
 
 // safeInline preserves a small set of formatting tokens while escaping all
 // user text. Raw HTML, links, Vue expressions and arbitrary Markdown remain text.
@@ -191,6 +220,10 @@ func renderMarkdown(page Page, blog bool) string {
 				base = "/" + blogSlug
 			}
 			fmt.Fprintf(&out, "![%s](%s/media/%s.png)\n", literal(b.Text), base, b.URL)
+		case "database":
+			if blog && validSlug(b.Text) && regexp.MustCompile(`^[A-Za-z0-9_-]{4,64}$`).MatchString(b.URL) {
+				fmt.Fprintf(&out, "{{dianhui-data:%s/%s}}\n", b.Text, b.URL)
+			}
 		default:
 			for _, line := range strings.Split(b.Text, "\n") {
 				fmt.Fprintf(&out, "%s\n", safeInline(line))
@@ -202,6 +235,9 @@ func renderMarkdown(page Page, blog bool) string {
 }
 
 func source(site string, j Job) error {
+	if j.Kind == "knowledge" {
+		return knowledgeSource(site, j)
+	}
 	theme := filepath.Join(site, ".vitepress", "theme")
 	if err := os.MkdirAll(theme, 0755); err != nil {
 		return err
@@ -230,7 +266,11 @@ func source(site string, j Job) error {
 		if p.Slug == "index" || p.Nav {
 			nav = append(nav, entry)
 		}
-		if err := os.WriteFile(filepath.Join(site, p.Slug+".md"), []byte(markdown(p)), 0644); err != nil {
+		content := markdown(p)
+		if j.Kind == "document" && p.Slug == "index" && j.Draft.HomePageMode != "docs" {
+			content = vitePressHomeFrontmatter(j.Draft) + content
+		}
+		if err := os.WriteFile(filepath.Join(site, p.Slug+".md"), []byte(content), 0644); err != nil {
 			return err
 		}
 	}
@@ -276,6 +316,78 @@ func source(site string, j Job) error {
 	return os.WriteFile(filepath.Join(theme, "style.css"), []byte(":root { --vp-c-brand-1: "+j.Draft.Color+"; }"), 0644)
 }
 
+func knowledgeSource(site string, j Job) error {
+	if err := os.MkdirAll(site, 0755); err != nil {
+		return err
+	}
+	for _, p := range j.Draft.Pages {
+		name := p.Slug
+		if name == "index" {
+			name = "index"
+		}
+		var content strings.Builder
+		content.WriteString("---\ntitle: ")
+		content.WriteString(yamlQuoted(p.Title))
+		if strings.TrimSpace(p.Category) != "" {
+			content.WriteString("\ncategory: ")
+			content.WriteString(yamlQuoted(p.Category))
+		}
+		if len(p.Tags) > 0 {
+			content.WriteString("\ntags:\n")
+			for _, tag := range p.Tags {
+				content.WriteString("  - ")
+				content.WriteString(yamlQuoted(tag))
+				content.WriteByte('\n')
+			}
+		}
+		content.WriteString("---\n\n")
+		content.WriteString(markdown(p))
+		if err := os.WriteFile(filepath.Join(site, name+".md"), []byte(content.String()), 0644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func vitePressHomeFrontmatter(d Draft) string {
+	name := strings.TrimSpace(d.HomeHeroName)
+	if name == "" {
+		name = d.Title
+	}
+	text := strings.TrimSpace(d.HomeHeroText)
+	if text == "" {
+		text = "文档与知识，一站式发布"
+	}
+	tagline := strings.TrimSpace(d.HomeHeroTagline)
+	if tagline == "" {
+		tagline = d.Description
+	}
+	var out strings.Builder
+	out.WriteString("---\nlayout: home\nhero:\n  name: ")
+	out.WriteString(yamlQuoted(name))
+	out.WriteString("\n  text: ")
+	out.WriteString(yamlQuoted(text))
+	out.WriteString("\n  tagline: ")
+	out.WriteString(yamlQuoted(tagline))
+	if strings.TrimSpace(d.HomeActionText) != "" {
+		link := strings.TrimSpace(d.HomeActionLink)
+		if link == "" {
+			link = "/"
+		}
+		out.WriteString("\n  actions:\n    - theme: brand\n      text: ")
+		out.WriteString(yamlQuoted(strings.TrimSpace(d.HomeActionText)))
+		out.WriteString("\n      link: ")
+		out.WriteString(yamlQuoted(link))
+	}
+	out.WriteString("\n---\n\n")
+	return out.String()
+}
+
+func yamlQuoted(value string) string {
+	data, _ := json.Marshal(value)
+	return string(data)
+}
+
 func (a *App) build(j Job) error {
 	releases := filepath.Join(a.Root, "releases")
 	if err := os.MkdirAll(releases, 0750); err != nil {
@@ -296,6 +408,9 @@ func (a *App) build(j Job) error {
 		prepare = a.blogSource
 		image = env("DIANHUI_BLOG_IMAGE", "dianhui-blog-builder")
 		memory, scratch, timeout = "1024m", "256m", 180*time.Second
+	}
+	if j.Kind == "knowledge" {
+		prepare = knowledgeSource
 	}
 	if err = prepare(site, j); err != nil {
 		return err
@@ -333,7 +448,8 @@ func (a *App) build(j Job) error {
 		args = append(args, "--mount", "type=bind,source="+filepath.Join(themes, j.Draft.Theme)+",target=/opt/theme,readonly",
 			"--env", "DIANHUI_THEME="+j.Draft.Theme, "--env", "DIANHUI_HUGO=/opt/theme/tools/hugo")
 	}
-	args = append(args, "--mount", "type=bind,source="+site+",target=/work/source,readonly", image)
+	args = append(args, "--mount", "type=bind,source="+site+",target=/work/source,readonly",
+		"--env", "DIANHUI_BUILD_KIND="+j.Kind, "--env", "DIANHUI_SITE_SLUG="+j.Slug, "--env", "DIANHUI_SITE_TITLE="+j.Draft.Title, image)
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Stderr = io.Discard
 	stream, err := cmd.StdoutPipe()

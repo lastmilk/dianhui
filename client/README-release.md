@@ -14,4 +14,3 @@ Create a long-lived upload/release key in a trusted environment and keep a prote
 Example encoding command: `base64 -w 0 dianhui-release.jks` (Linux/macOS) or `[Convert]::ToBase64String([IO.File]::ReadAllBytes('dianhui-release.jks'))` (PowerShell). Back up the keystore and passwords securely. Losing the signing key prevents updating the same Android application identity.
 
 For a local release build, place `key.properties` in `client/android/` with `storeFile`, `storePassword`, `keyAlias`, and `keyPassword`. That file and keystore are ignored by Git.
-

@@ -7,6 +7,53 @@
   <title>点汇文档工作台</title>
 </head>
 <body>
+  <div id="dianhui-geetest-host" style="position:fixed;inset:0;z-index:99999;pointer-events:none"></div>
+  <script src="https://static.geetest.com/v4/gt4.js"></script>
+  <script>
+    window.dianhuiCaptchaReject = null;
+    window.dianhuiCancelGeeTest = function () {
+      if (window.dianhuiCaptchaReject) window.dianhuiCaptchaReject(new Error('cancelled'));
+      window.dianhuiCaptchaReject = null;
+      var host = document.getElementById('dianhui-geetest-host');
+      host.replaceChildren();
+      host.style.pointerEvents = 'none';
+    };
+    window.dianhuiVerifyGeeTest = function (captchaId) {
+      return new Promise(function (resolve, reject) {
+        if (typeof initGeetest4 !== 'function') return reject(new Error('GeeTest unavailable'));
+        window.dianhuiCaptchaReject = reject;
+        var host = document.getElementById('dianhui-geetest-host');
+        host.style.pointerEvents = 'auto';
+        initGeetest4({ captchaId: captchaId, product: 'bind', language: 'zho' }, function (captcha) {
+          captcha.appendTo(host);
+          var settled = false;
+          var finish = function (fn, value) {
+            if (settled) return;
+            settled = true;
+            window.dianhuiCaptchaReject = null;
+            host.replaceChildren();
+            host.style.pointerEvents = 'none';
+            fn(value);
+          };
+          captcha.onSuccess(function () {
+            try {
+              var result = captcha.getValidate();
+              if (!result) return finish(reject, new Error('GeeTest returned no validation result'));
+              finish(resolve, result);
+            } catch (error) { finish(reject, error); }
+          });
+          captcha.onError(function (error) {
+            finish(reject, error || new Error('GeeTest failed'));
+          });
+          captcha.onClose(function () { finish(reject, new Error('GeeTest cancelled')); });
+          captcha.onReady(function () { captcha.showCaptcha(); });
+        });
+      });
+    };
+    window.dianhuiVerifyGeeTestJson = async function (captchaId) {
+      return JSON.stringify(await window.dianhuiVerifyGeeTest(captchaId));
+    };
+  </script>
   <script src="flutter_bootstrap.js" async></script>
 </body>
 </html>

@@ -4,6 +4,7 @@
 /builder/node_modules/
 /site/node_modules/
 /site/dist/
+/.deploy-staging/
 /site/public/flutter_service_worker.js
 /blog-builder/node_modules/
 /blog-builder/hexo/node_modules/
@@ -15,7 +16,7 @@
 **/local.properties
 client/android/key.properties
 client/android/*.jks
+client/android/*.p12
 client/android/*.keystore
 **/Generated.xcconfig
 **/flutter_export_environment.sh
-

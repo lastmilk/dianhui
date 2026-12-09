@@ -88,9 +88,18 @@ const addNodes = (target, markup) => {
   for (const n of fragment.childNodes) { n.parentNode = target; target.childNodes.push(n) }
 }
 const scriptAssets = new Map()
+let hasDatabaseEmbeds = false
 
 for (const file of files) {
-  const doc = parse(await fs.readFile(file, 'utf8'))
+  let html = await fs.readFile(file, 'utf8')
+  let fileHasDatabaseEmbeds = false
+  html = html.replace(/\{\{dianhui-data:([a-z][a-z0-9-]{0,38}[a-z0-9])\/([A-Za-z0-9_-]{4,64})\}\}/g,
+    (_, database, table) => {
+      fileHasDatabaseEmbeds = true
+      hasDatabaseEmbeds = true
+      return '<div class="dianhui-database-embed" data-database="' + database + '" data-table="' + table + '"><p>正在加载数据…</p></div>'
+    })
+  const doc = parse(html)
   const home = path.relative(output, file) === 'index.html'
   let head, body
   const traverse = node => {
@@ -146,7 +155,43 @@ for (const file of files) {
     addNodes(body, '<aside class="dianhui-profile" aria-label="点汇文档"><a data-no-swup href="/">博客首页</a>' +
       (home && links ? '<h2>公开文档</h2><ul>' + links + '</ul>' : '') +
       '<small>' + credit + '</small></aside>')
+    if (fileHasDatabaseEmbeds) addNodes(body, '<script defer src="' + base + '_dianhui/database-embed.js"></script>')
   }
   await fs.writeFile(file, serialize(doc))
 }
 for (const [id, source] of scriptAssets) await put(output, '_dianhui/scripts/' + id + '.js', source)
+if (hasDatabaseEmbeds) {
+  await put(output, '_dianhui/database-embed.js', `
+(() => {
+  const render = async () => {
+    for (const host of document.querySelectorAll('.dianhui-database-embed:not([data-loaded])')) {
+      host.dataset.loaded = '1';
+      try {
+        const db = host.dataset.database;
+        const table = host.dataset.table;
+        const response = await fetch('/_dianhui/data/' + encodeURIComponent(db) + '/' + encodeURIComponent(table) + '.json', { credentials: 'omit' });
+        if (!response.ok) throw new Error('unavailable');
+        const data = await response.json();
+        const grid = document.createElement('div');
+        grid.style.overflowX = 'auto';
+        const tableElement = document.createElement('table');
+        const head = document.createElement('thead');
+        const header = document.createElement('tr');
+        for (const field of data.Fields || []) { const cell = document.createElement('th'); cell.textContent = field.Name; header.append(cell); }
+        head.append(header); tableElement.append(head);
+        const body = document.createElement('tbody');
+        for (const record of data.Records || []) {
+          const row = document.createElement('tr');
+          for (const field of data.Fields || []) { const cell = document.createElement('td'); cell.textContent = (record.Values || {})[field.ID] || ''; row.append(cell); }
+          body.append(row);
+        }
+        tableElement.append(body); grid.append(tableElement); host.replaceChildren(grid);
+        host.setAttribute('aria-label', data.Database + ' · ' + data.Table);
+      } catch (_) { host.textContent = '数据暂时无法读取'; }
+    }
+  };
+  render();
+  new MutationObserver(render).observe(document.documentElement, { childList: true, subtree: true });
+})();
+`)
+}

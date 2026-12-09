@@ -43,6 +43,19 @@ type WeChatConfig struct {
 	APIV3KeyEncrypted, PrivateKeyEncrypted, PlatformCertificateEncrypted string
 	Enabled                                                              bool
 }
+type GeeTestAdminConfig struct {
+	Configured, Enabled            bool
+	CaptchaID, CaptchaKeyEncrypted string
+}
+type AliyunSMSAdminConfig struct {
+	Configured, Enabled                                                 bool
+	AccessKeyIDEncrypted, AccessKeySecretEncrypted                      string
+	SignName, TemplateCode, TemplateParam, SchemeName, Region, Endpoint string
+}
+type SecurityIntegrationsConfig struct {
+	GeeTest   GeeTestAdminConfig
+	AliyunSMS AliyunSMSAdminConfig
+}
 type AdminCredential struct {
 	Username, Salt, Hash string
 	MustChange           bool
@@ -453,6 +466,141 @@ func (a *App) adminAPI(w http.ResponseWriter, r *http.Request, s *State, user, p
 		}
 		*out = list
 		return true, nil
+	case path == "admin/integrations" && r.Method == "GET":
+		gee := s.SecurityIntegrations.GeeTest
+		sms := s.SecurityIntegrations.AliyunSMS
+		geeView := map[string]any{"Enabled": gee.Enabled, "Configured": gee.Configured, "CaptchaID": gee.CaptchaID, "HasCaptchaKey": gee.CaptchaKeyEncrypted != ""}
+		smsView := map[string]any{"Enabled": sms.Enabled, "Configured": sms.Configured, "SignName": sms.SignName, "TemplateCode": sms.TemplateCode, "TemplateParam": sms.TemplateParam, "SchemeName": sms.SchemeName, "Region": sms.Region, "Endpoint": sms.Endpoint, "HasAccessKeyID": sms.AccessKeyIDEncrypted != "", "HasAccessKeySecret": sms.AccessKeySecretEncrypted != ""}
+		if gee.Configured {
+			if gee.CaptchaID == "" {
+				id, _, _ := geeTestConfig()
+				geeView["CaptchaID"] = id
+			}
+			if gee.CaptchaKeyEncrypted == "" {
+				_, key, _ := geeTestConfig()
+				geeView["HasCaptchaKey"] = key != ""
+			}
+		}
+		if !gee.Configured {
+			id, key, envConfigured := geeTestConfig()
+			geeView["Enabled"], geeView["Configured"], geeView["CaptchaID"], geeView["HasCaptchaKey"], geeView["Source"] = envConfigured, envConfigured, id, key != "", "environment"
+		}
+		if !sms.Configured {
+			id, secret, sign, template, scheme, envConfigured, _ := smsSettings()
+			smsView["Enabled"], smsView["Configured"], smsView["SignName"], smsView["TemplateCode"], smsView["SchemeName"] = envConfigured, envConfigured, sign, template, scheme
+			smsView["HasAccessKeyID"], smsView["HasAccessKeySecret"], smsView["Source"] = id != "", secret != "", "environment"
+		} else {
+			id, secret, sign, template, scheme, _, _ := smsSettings()
+			if sms.SignName == "" {
+				smsView["SignName"] = sign
+			}
+			if sms.TemplateCode == "" {
+				smsView["TemplateCode"] = template
+			}
+			if sms.SchemeName == "" {
+				smsView["SchemeName"] = scheme
+			}
+			if sms.AccessKeyIDEncrypted == "" {
+				smsView["HasAccessKeyID"] = id != ""
+			}
+			if sms.AccessKeySecretEncrypted == "" {
+				smsView["HasAccessKeySecret"] = secret != ""
+			}
+		}
+		*out = map[string]any{"GeeTest": geeView, "AliyunSMS": smsView}
+		return true, nil
+	case path == "admin/integrations" && r.Method == "PUT":
+		var in struct {
+			GeeTest struct {
+				Enabled               bool
+				CaptchaID, CaptchaKey string
+			}
+			AliyunSMS struct {
+				Enabled                                                             bool
+				AccessKeyID, AccessKeySecret                                        string
+				SignName, TemplateCode, TemplateParam, SchemeName, Region, Endpoint string
+			}
+		}
+		if e := decode(w, r, &in); e != nil {
+			return true, e
+		}
+		gee := s.SecurityIntegrations.GeeTest
+		gee.Configured = true
+		gee.Enabled = in.GeeTest.Enabled
+		gee.CaptchaID = strings.TrimSpace(in.GeeTest.CaptchaID)
+		if in.GeeTest.CaptchaKey != "" {
+			sealed, e := a.sealSecret(strings.TrimSpace(in.GeeTest.CaptchaKey))
+			if e != nil {
+				return true, e
+			}
+			gee.CaptchaKeyEncrypted = sealed
+		}
+		keyForValidation, e := a.openSecret(gee.CaptchaKeyEncrypted)
+		if e != nil {
+			return true, e
+		}
+		if keyForValidation == "" {
+			_, keyForValidation, _ = geeTestConfig()
+		}
+		if gee.Enabled && (gee.CaptchaID == "" || keyForValidation == "") {
+			return true, bad(400, "启用极验前请填写 captchaId 与服务端 Key")
+		}
+		sms := s.SecurityIntegrations.AliyunSMS
+		sms.Configured = true
+		sms.Enabled = in.AliyunSMS.Enabled
+		sms.SignName = strings.TrimSpace(in.AliyunSMS.SignName)
+		sms.TemplateCode = strings.TrimSpace(in.AliyunSMS.TemplateCode)
+		sms.TemplateParam = strings.TrimSpace(in.AliyunSMS.TemplateParam)
+		sms.SchemeName = strings.TrimSpace(in.AliyunSMS.SchemeName)
+		sms.Region = strings.TrimSpace(in.AliyunSMS.Region)
+		sms.Endpoint = strings.TrimSpace(in.AliyunSMS.Endpoint)
+		if sms.TemplateParam == "" {
+			sms.TemplateParam = `{"code":"##code##"}`
+		}
+		if len(sms.SignName) > 80 || len(sms.TemplateCode) > 100 || len(sms.TemplateParam) > 4096 || len(sms.SchemeName) > 20 || len(sms.Region) > 64 || len(sms.Endpoint) > 255 || !json.Valid([]byte(sms.TemplateParam)) {
+			return true, bad(400, "阿里云短信配置格式无效，请检查签名、模板、方案和 JSON 模板参数")
+		}
+		if in.AliyunSMS.AccessKeyID != "" {
+			sealed, e := a.sealSecret(strings.TrimSpace(in.AliyunSMS.AccessKeyID))
+			if e != nil {
+				return true, e
+			}
+			sms.AccessKeyIDEncrypted = sealed
+		}
+		if in.AliyunSMS.AccessKeySecret != "" {
+			sealed, e := a.sealSecret(strings.TrimSpace(in.AliyunSMS.AccessKeySecret))
+			if e != nil {
+				return true, e
+			}
+			sms.AccessKeySecretEncrypted = sealed
+		}
+		id, e := a.openSecret(sms.AccessKeyIDEncrypted)
+		if e != nil {
+			return true, e
+		}
+		secret, e := a.openSecret(sms.AccessKeySecretEncrypted)
+		if e != nil {
+			return true, e
+		}
+		envID, envSecret, envSign, envTemplate, _, _, _ := smsSettings()
+		if id == "" {
+			id = envID
+		}
+		if secret == "" {
+			secret = envSecret
+		}
+		if sms.SignName == "" {
+			sms.SignName = envSign
+		}
+		if sms.TemplateCode == "" {
+			sms.TemplateCode = envTemplate
+		}
+		if sms.Enabled && (id == "" || secret == "" || sms.SignName == "" || sms.TemplateCode == "") {
+			return true, bad(400, "启用阿里云短信前请填写 AccessKey、短信签名和模板 Code")
+		}
+		s.SecurityIntegrations = SecurityIntegrationsConfig{GeeTest: gee, AliyunSMS: sms}
+		*out = map[string]bool{"Saved": true}
+		return true, nil
 	case path == "admin/wechat" && r.Method == "GET":
 		*out = map[string]any{"AppID": s.WeChat.AppID, "MerchantID": s.WeChat.MerchantID, "CertificateSerial": s.WeChat.CertificateSerial, "NotifyURL": s.WeChat.NotifyURL, "Enabled": s.WeChat.Enabled, "HasAPIV3Key": s.WeChat.APIV3KeyEncrypted != "", "HasPrivateKey": s.WeChat.PrivateKeyEncrypted != "", "HasPlatformCertificate": s.WeChat.PlatformCertificateEncrypted != ""}
 		return true, nil
@@ -590,7 +738,8 @@ func (a *App) membershipAPI(w http.ResponseWriter, r *http.Request, s *State, us
 		if !account.MembershipUntil.IsZero() {
 			until = account.MembershipUntil
 		}
-		*out = map[string]any{"Tier": tier, "PlanID": account.MembershipPlanID, "Until": until, "Plans": activeMembershipPlans(s)}
+		active := account.MembershipTier == "member" && (account.MembershipUntil.IsZero() || account.MembershipUntil.After(time.Now()))
+		*out = map[string]any{"Tier": tier, "Active": active, "PlanID": account.MembershipPlanID, "Until": until, "Plans": activeMembershipPlans(s)}
 		return true, nil
 	case "membership/orders":
 		if r.Method != "POST" {

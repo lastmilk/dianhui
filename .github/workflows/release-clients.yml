@@ -90,4 +90,3 @@ jobs:
           tag_name: ${{ inputs.tag || github.ref_name }}
           files: release-assets/*
           generate_release_notes: true
-

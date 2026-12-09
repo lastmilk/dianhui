@@ -69,6 +69,12 @@ func normalizeState(s *State) {
 	if s.Databases == nil {
 		s.Databases = map[string]map[string]UserDatabase{}
 	}
+	if s.MySQLCredentials == nil {
+		s.MySQLCredentials = map[string]MySQLCredential{}
+	}
+	if s.StaticSites == nil {
+		s.StaticSites = map[string]map[string]StaticSite{}
+	}
 	if s.PaymentOrders == nil {
 		s.PaymentOrders = map[string]MembershipOrder{}
 	}
@@ -77,6 +83,9 @@ func normalizeState(s *State) {
 	}
 	if s.CustomDomains == nil {
 		s.CustomDomains = map[string]CustomDomain{}
+	}
+	if s.WorkspaceAppearance == nil {
+		s.WorkspaceAppearance = map[string]WorkspaceAppearance{}
 	}
 	if s.MembershipPlans == nil {
 		s.MembershipPlans = []MembershipPlan{}
@@ -279,6 +288,11 @@ func accountUsage(a *App, ctx context.Context, username string, docs map[string]
 	} else {
 		used += int64(len(b))
 	}
+	staticBytes, err := directorySize(filepath.Join(a.Root, "static", username))
+	if err != nil {
+		return 0, err
+	}
+	used += staticBytes
 	return used, nil
 }
 

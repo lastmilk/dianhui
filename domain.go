@@ -1,12 +1,26 @@
 package main
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 )
+
+func accountHasRemoteMySQL(account Account, now time.Time) bool {
+	return account.MembershipTier == "member" && (account.MembershipUntil.IsZero() || account.MembershipUntil.After(now))
+}
+
+func (a *App) accountHasActiveMembership(owner string) bool {
+	active := false
+	_ = a.view(context.Background(), func(s *State) error {
+		active = accountHasRemoteMySQL(s.Accounts[findAccountEmail(s, owner)], time.Now())
+		return nil
+	})
+	return active
+}
 
 func (a *App) domainAPI(w http.ResponseWriter, r *http.Request, s *State, user, path string, out *any) (bool, error) {
 	if path != "custom-domains" && !strings.HasPrefix(path, "custom-domains/") {
@@ -105,7 +119,7 @@ func (a *App) domainAPI(w http.ResponseWriter, r *http.Request, s *State, user, 
 		if actual != expected {
 			return true, bad(409, "CNAME 目标不匹配，请指向 "+d.VerificationTarget)
 		}
-		d.Status = "active"
+		d.Status = "dns_verified_tls_pending"
 		d.VerifiedAt = time.Now().UTC()
 		s.CustomDomains[host] = d
 		*out = d
